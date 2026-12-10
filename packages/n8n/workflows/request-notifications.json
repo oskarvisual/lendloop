@@ -150,7 +150,8 @@
         "options": {
           "responseCode": 502
         }
-      }
+      },
+      "notes": "Answers 502 so the caller retries instead of treating the delivery as complete."
     }
   ],
   "connections": {
