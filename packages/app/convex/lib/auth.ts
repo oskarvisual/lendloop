@@ -1,6 +1,7 @@
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx, MutationCtx } from "../_generated/server";
 import { RuleError } from "./rules";
+import { env } from "../_generated/server";
 
 export type UserDoc = Doc<"users">;
 
@@ -21,6 +22,7 @@ export async function findUser(
   if (identity === null) {
     throw new RuleError("unauthenticated", "You must be signed in.");
   }
+  checkIssuerConfigured();
 
   return ctx.db
     .query("users")
@@ -43,6 +45,7 @@ export async function requireUser(ctx: MutationCtx): Promise<UserDoc> {
   if (identity === null) {
     throw new RuleError("unauthenticated", "You must be signed in.");
   }
+  checkIssuerConfigured();
 
   // First authenticated call for this Clerk user: provision a minimal row.
   const now = Date.now();
@@ -84,11 +87,36 @@ export async function requireUserForRead(
   if (identity === null) {
     throw new RuleError("unauthenticated", "You must be signed in.");
   }
+  checkIssuerConfigured();
 
   return ctx.db
     .query("users")
     .withIndex("by_clerkId", (q) => q.eq("clerkId", identity.subject))
     .unique();
+}
+
+/**
+ * The placeholder the setup script sets when the Clerk keys are still the
+ * ones from the template.
+ */
+const PLACEHOLDER_ISSUER = "https://replace-me.clerk.accounts.dev";
+
+/**
+ * Explain that the Clerk issuer is still the placeholder.
+ *
+ * Without this, a token signed by nobody in particular is rejected with a
+ * bare "Invalid token", which says nothing about what to fix. The check is
+ * here rather than in `auth.config.ts` because that file is loaded by every
+ * deploy: throwing there would stop the setup before it had finished.
+ */
+function checkIssuerConfigured(): void {
+  if (env.CLERK_JWT_ISSUER_DOMAIN === PLACEHOLDER_ISSUER) {
+    throw new RuleError(
+      "clerk_not_configured",
+      "The Clerk keys are still the placeholders. Add your own keys to " +
+        ".env.local and run `npm run setup` again — see the README, step 3.",
+    );
+  }
 }
 
 /** Same as `requireUser` but also enforces the admin role. */
