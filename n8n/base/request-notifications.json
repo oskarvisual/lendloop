@@ -252,7 +252,8 @@
         "specifyBody": "json",
         "jsonBody": "={{ JSON.parse($json.signedBody) }}"
       },
-      "notes": "Marks the failure in Convex so it is visible in the dashboard."
+      "notes": "Marks the failure in Convex so it is visible in the dashboard.",
+      "onError": "continueErrorOutput"
     },
     {
       "id": "ll000000-0000-4000-8000-000000000008",
@@ -280,7 +281,7 @@
       ],
       "parameters": {
         "respondWith": "json",
-        "responseBody": "={{ { ok: false, eventId: $json.eventId, error: $('Notify user').first().error?.message ?? 'notification failed' } }}",
+        "responseBody": "={{ { ok: false, eventId: $json.eventId ?? $('Build notification').first().json.eventId ?? null, error: $json.error?.message ?? $json.message ?? $('Notify user').first().error?.message ?? 'notification failed' } }}",
         "options": {
           "responseCode": 502
         }
@@ -363,6 +364,13 @@
     },
     "Record failure": {
       "main": [
+        [
+          {
+            "node": "Respond failure",
+            "type": "main",
+            "index": 0
+          }
+        ],
         [
           {
             "node": "Respond failure",
