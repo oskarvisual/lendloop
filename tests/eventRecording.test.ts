@@ -236,6 +236,31 @@ describe("approving a request whose dates have passed", () => {
 });
 
 describe("finding a running sweeper chain", () => {
+  it("does not start a second chain when one is scheduled further out", async () => {
+    // The regression: the "already running" check only looked at the next
+    // interval, so a sweep scheduled further out did not count and every
+    // call started another chain. The number of chains grew without bound.
+    const t = convexTest(schema, modules);
+
+    // Schedule a sweep far in the future. The system table is read-only, so
+    // the schedule goes through the scheduler.
+    await t.run(async (ctx) => {
+      await ctx.scheduler.runAfter(
+        10 * 60_000,
+        internal.deliverySweeper.sweepDeliveries,
+        { reschedule: false },
+      );
+    });
+
+    const result = await t.mutation(
+      internal.deliverySweeper.ensureSweeperRunning,
+      {},
+    );
+
+    // The sweep further out is still a running chain.
+    expect(result.started).toBe(false);
+  });
+
   it("counts a pending sweep as a running chain", async () => {
     const t = convexTest(schema, modules);
 

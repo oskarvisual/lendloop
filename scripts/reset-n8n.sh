@@ -19,11 +19,17 @@ docker compose --env-file "$ENV_FILE" down -v
 docker compose --env-file "$ENV_FILE" up -d
 
 echo "==> waiting for n8n"
-for _ in $(seq 1 45); do
+# The HTTP server has to be up before the REST API can be used, and the
+# database has to be initialised before the CLI can import into it. The
+# health check covers both: it only answers once n8n is serving.
+for _ in $(seq 1 60); do
   if curl -sf http://localhost:5678/healthz >/dev/null 2>&1; then break; fi
   sleep 2
 done
-# The database has to be initialised before the CLI can import into it.
+if ! curl -sf http://localhost:5678/healthz >/dev/null 2>&1; then
+  echo "error: n8n did not become healthy." >&2
+  exit 1
+fi
 for _ in $(seq 1 30); do
   if docker exec "$CONTAINER" n8n list:workflow >/dev/null 2>&1; then break; fi
   sleep 2
@@ -32,10 +38,17 @@ done
 echo "==> importing workflows"
 docker exec lendloop-n8n n8n import:workflow --separate --input=/workflows/
 
-echo "==> publishing workflows"
-for id in $(docker exec lendloop-n8n n8n list:workflow | cut -d'|' -f1); do
-  docker exec lendloop-n8n n8n publish:workflow --id="$id" | grep -i publishing || true
-done
+# The owner account is created first: the activation goes through the REST
+# API, which needs a session.
+echo "==> creating the owner account"
+node "$(dirname "$0")/n8n-setup-owner.mjs"
+
+# An imported workflow is **inactive**, and an inactive workflow has no
+# production webhook — calling it answers 404. `n8n publish:workflow`
+# publishes a *version*, it does not activate anything, so activation goes
+# through the REST API.
+echo "==> activating workflows"
+node "$(dirname "$0")/n8n-activate-workflows.mjs"
 
 echo "==> restarting so the webhooks register"
 docker restart lendloop-n8n >/dev/null
@@ -48,6 +61,4 @@ console.log('workflows:', db.prepare('select count(*) c from workflow_entity').g
 console.log('webhooks:', JSON.stringify(db.prepare('select webhookPath, method, workflowId from webhook_entity').all()));
 "
 
-# The volume wipe also removes the owner account.
-echo "==> creating the owner account"
-node "$(dirname "$0")/n8n-setup-owner.mjs"
+echo "==> done"

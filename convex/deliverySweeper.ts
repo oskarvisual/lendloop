@@ -92,16 +92,23 @@ export const sweepDeliveries = internalAction({
     const shouldReschedule = args.reschedule !== false;
 
     if (shouldReschedule) {
-      // Schedule the next sweep first, so a failure in this run does not
-      // stop the sweeper from running again.
+      // Ask the **mutation** to schedule the next sweep.
       //
-      // `ctx.scheduler.runAfter` from an action is not atomic with the
-      // action, but that is fine here: the only thing that would be lost is
-      // one sweep interval, and the next one picks it up.
-      await ctx.scheduler.runAfter(
-        SWEEP_INTERVAL_MS,
-        internal.deliverySweeper.sweepDeliveries,
-        { reschedule: true },
+      // Scheduling from an action is not atomic with the action: if the
+      // action dies before it reaches the scheduling call — or before it
+      // reaches this call at all — the chain ends. With no working cron to
+      // restart it, the pending events would wait forever.
+      //
+      // Scheduling from a mutation *is* atomic with the mutation, so the
+      // successor is guaranteed to exist once the mutation commits.
+      //
+      // The mutation is the **only** thing that schedules a successor. When
+      // the sweep scheduled one itself *and* asked the mutation to, every
+      // sweep would create two chains and the number of chains would grow
+      // without bound.
+      await ctx.runMutation(
+        internal.deliverySweeper.ensureSweeperRunning,
+        {},
       );
     }
 
@@ -202,16 +209,29 @@ export const ensureSweeperRunning = internalMutation({
     const isPending = (row: { state?: { kind?: string } }) =>
       row.state?.kind === "pending";
 
-    const nextSweep = scheduled
+    // **Any** pending sweep counts as a running chain.
+    //
+    // The window used to be limited to the next interval, which meant a sweep
+    // scheduled further out did not count and every call started another
+    // chain. The number of chains then grew without bound: each sweep
+    // created two successors, and the sweeper ran several times per interval
+    // for the lifetime of the deployment.
+    //
+    // There is no reason to prefer a sweep further out over a nearer one:
+    // either way the sweeper runs within the next interval, and the claim
+    // it recovers is the same one.
+    const pendingSweeps = scheduled
       .filter(isSweep)
       .filter(isPending)
       .map((row) => row.scheduledTime ?? 0)
       .filter((time) => time > now)
-      .sort((a, b) => a - b)[0];
+      .sort((a, b) => a - b);
 
-    if (nextSweep !== undefined && nextSweep - now <= SWEEP_INTERVAL_MS * 2) {
+    const nextSweep = pendingSweeps[0];
+
+    if (nextSweep !== undefined) {
       // A sweep is already scheduled. Do not start a second chain.
-      return { started: false, nextSweep };
+      return { started: false, nextSweep, pending: pendingSweeps.length };
     }
 
     await ctx.scheduler.runAfter(
@@ -222,6 +242,6 @@ export const ensureSweeperRunning = internalMutation({
       { reschedule: true },
     );
 
-    return { started: true };
+    return { started: true, pending: 0 };
   },
 });

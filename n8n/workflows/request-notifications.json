@@ -117,7 +117,8 @@
         "mode": "runOnceForEachItem",
         "jsCode": "// Sign the request and send it.\n//\n// The signature covers the method, path, timestamp, event id and the body:\n//\n//     <METHOD>\\n<PATH>\\n<TIMESTAMP>\\n<EVENT-ID>\\n<BODY>\n//\n// Signing and sending happen in one node on purpose. n8n's HTTP Request node\n// replaces the item with its response, so a downstream node would lose the\n// fields it needs; reading them back from a named node would always pick\n// the first item, and a batch of loans would all get the first loan's\n// reminder. Here the item is left untouched, so each loan carries its own\n// data all the way through.\n//\n// The body is canonicalised before it is signed, so both sides agree on the\n// meaning of the body rather than on its literal bytes.\n//\n// The secret comes from the n8n environment. It is NEVER stored in this\n// workflow file.\nconst crypto = require('crypto');\n\nconst SECRET = $env.N8N_SHARED_SECRET;\n\nif (!SECRET) {\n  throw new Error('N8N_SHARED_SECRET is not configured in n8n.');\n}\n\n// The current item. Every field below comes from this item, so each loan in\n// a batch is handled with its own data.\n//\n// In \"run once for all items\" mode $json is the first input item, which is\n// what the fetch node wants; in \"run once for each item\" mode $json is the\n// item being processed.\nconst incoming = $json;\nconst url = $env.CONVEX_SITE_URL + '/api/automation/activity';\n\nconst timestamp = Date.now();\nconst eventId = 'activity-failure:' + incoming.eventId;\n\nfunction canonicalize(value) {\n  if (value === null || typeof value !== 'object') return JSON.stringify(value ?? null);\n  if (Array.isArray(value)) return '[' + value.map(canonicalize).join(',') + ']';\n  const keys = Object.keys(value).sort();\n  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalize(value[k])).join(',') + '}';\n}\n\n// A GET request has no body, so the signed body is the empty string.\nconst body = canonicalize({\n  type: incoming.type,\n  status: 'failed',\n  idempotencyKey: incoming.idempotencyKey + ':failed',\n  requestId: incoming.requestId,\n  loanId: incoming.loanId,\n  eventId: incoming.eventId,\n  detail: 'Notification delivery failed',\n});\n\nconst canonical = [\n  'POST',\n  '/api/automation/activity',\n  String(timestamp),\n  eventId,\n  body,\n].join('\\n');\n\nconst signature = crypto.createHmac('sha256', SECRET).update(canonical).digest('hex');\n\nconst response = await this.helpers.httpRequest({\n  method: 'POST',\n  url,\n  body,\n  options: {\n    response: {\n      response: {\n        neverError: true,\n      },\n    },\n    timeout: 10000,\n  },\n  headers: {\n    Authorization: 'Bearer ' + SECRET,\n    'Content-Type': 'application/json',\n    'x-lendloop-signature': 'sha256=' + signature,\n    'x-lendloop-timestamp': String(timestamp),\n    'x-lendloop-event-id': eventId,\n  },\n});\n\n// The helper returns either the parsed body or a full response object,\n// depending on the options. Normalise both into the same shape.\nconst raw = response && response.body !== undefined ? response.body : response;\nconst statusCode =\n  response && response.statusCode !== undefined ? response.statusCode : 200;\n\n// The response is attached to the item without replacing it, so the\n// fields the next node needs are still there.\n//\n// This node runs once per item, so it returns a single item.\nreturn {\n  json: {\n    ...incoming,\n    httpStatus: statusCode,\n    httpBody: typeof raw === 'string' ? raw : JSON.stringify(raw ?? null),\n    httpOk: statusCode >= 200 && statusCode < 300,\n  },\n};\n"
       },
-      "notes": "Signs the request and sends it in one step, so the item keeps its fields."
+      "notes": "Signs the request and sends it in one step, so the item keeps its fields.",
+      "onError": "continueErrorOutput"
     },
     {
       "id": "ll000000-0000-4000-8000-000000000008",
@@ -132,6 +133,23 @@
         "respondWith": "json",
         "responseBody": "={{ { ok: true, eventId: $json.eventId } }}",
         "options": {}
+      }
+    },
+    {
+      "id": "ll000000-0000-4000-8000-000000000009",
+      "name": "Respond failure",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        760,
+        220
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, eventId: $json.eventId ?? $('Build notification').first().json.eventId ?? null, error: $json.error?.message ?? $('Notify user').first().error?.message ?? 'the notification could not be delivered' } }}",
+        "options": {
+          "responseCode": 502
+        }
       }
     }
   ],
@@ -213,7 +231,14 @@
       "main": [
         [
           {
-            "node": "Respond",
+            "node": "Respond failure",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond failure",
             "type": "main",
             "index": 0
           }
