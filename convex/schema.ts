@@ -1,0 +1,168 @@
+import { defineSchema, defineTable } from "convex/server";
+import { v } from "convex/values";
+
+/**
+ * Canonical tool categories. Kept as a literal union so that both the
+ * validation layer and the UI can rely on a single source of truth.
+ */
+export const TOOL_CATEGORIES = [
+  "power-tools",
+  "hand-tools",
+  "garden",
+  "cleaning",
+  "kitchen",
+  "outdoor",
+  "sports",
+  "electronics",
+  "other",
+] as const;
+
+export type ToolCategory = (typeof TOOL_CATEGORIES)[number];
+
+/**
+ * Normalisation is deliberately *not* case folding for the id itself, but we
+ * keep a canonical display label so the UI never has to reformat.
+ */
+export const CATEGORY_LABELS: Record<ToolCategory, string> = {
+  "power-tools": "Power tools",
+  "hand-tools": "Hand tools",
+  garden: "Garden",
+  cleaning: "Cleaning",
+  kitchen: "Kitchen",
+  outdoor: "Outdoor",
+  sports: "Sports",
+  electronics: "Electronics",
+  other: "Other",
+};
+
+export const TOOL_CONDITIONS = ["new", "excellent", "good", "fair"] as const;
+export type ToolCondition = (typeof TOOL_CONDITIONS)[number];
+
+export const TOOL_STATUSES = ["available", "reserved", "lent", "unavailable"] as const;
+export type ToolStatus = (typeof TOOL_STATUSES)[number];
+
+export const REQUEST_STATUSES = [
+  "pending",
+  "approved",
+  "declined",
+  "cancelled",
+  "returned",
+] as const;
+export type RequestStatus = (typeof REQUEST_STATUSES)[number];
+
+export const LOAN_STATUSES = ["active", "returned", "overdue", "cancelled"] as const;
+export type LoanStatus = (typeof LOAN_STATUSES)[number];
+
+export const USER_ROLES = ["user", "admin"] as const;
+export type UserRole = (typeof USER_ROLES)[number];
+
+export const ACTIVITY_TYPES = [
+  "request.created",
+  "request.approved",
+  "request.declined",
+  "request.cancelled",
+  "loan.reminder_sent",
+  "automation.failed",
+] as const;
+export type ActivityType = (typeof ACTIVITY_TYPES)[number];
+
+export const ACTIVITY_STATUSES = ["pending", "success", "failed"] as const;
+export type ActivityStatus = (typeof ACTIVITY_STATUSES)[number];
+
+export default defineSchema({
+  /**
+   * Minimal mirror of the Clerk user. We deliberately store only what the
+   * product needs and never expose email publicly.
+   */
+  users: defineTable({
+    clerkId: v.string(),
+    name: v.optional(v.string()),
+    email: v.optional(v.string()),
+    role: v.optional(v.union(v.literal("user"), v.literal("admin"))),
+    trustedLender: v.optional(v.boolean()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index("by_clerkId", ["clerkId"])
+    .index("by_role", ["role"]),
+
+  tools: defineTable({
+    ownerId: v.id("users"),
+    name: v.string(),
+    category: v.string(),
+    condition: v.optional(v.string()),
+    description: v.optional(v.string()),
+    status: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index("by_owner", ["ownerId"])
+    .index("by_category", ["category"])
+    .index("by_status", ["status"]),
+
+  borrowRequests: defineTable({
+    toolId: v.id("tools"),
+    borrowerId: v.id("users"),
+    lenderId: v.id("users"),
+    startDate: v.number(),
+    endDate: v.number(),
+    status: v.union(
+      v.literal("pending"),
+      v.literal("approved"),
+      v.literal("declined"),
+      v.literal("cancelled"),
+      v.literal("returned"),
+    ),
+    message: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index("by_tool", ["toolId"])
+    .index("by_borrower", ["borrowerId"])
+    .index("by_lender", ["lenderId"])
+    .index("by_status", ["status"]),
+
+  loans: defineTable({
+    toolId: v.id("tools"),
+    requestId: v.id("borrowRequests"),
+    lenderId: v.id("users"),
+    borrowerId: v.id("users"),
+    startDate: v.number(),
+    dueDate: v.number(),
+    returnedAt: v.optional(v.number()),
+    status: v.union(
+      v.literal("active"),
+      v.literal("returned"),
+      v.literal("overdue"),
+      v.literal("cancelled"),
+    ),
+    lastReminderAt: v.optional(v.number()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index("by_borrower", ["borrowerId"])
+    .index("by_lender", ["lenderId"])
+    .index("by_tool", ["toolId"])
+    .index("by_status", ["status"])
+    .index("by_dueDate", ["dueDate"]),
+
+  /**
+   * Bounded activity log scoped to a loan/request. The `idempotencyKey` is
+   * unique so that n8n retries can never create duplicate activity rows.
+   */
+  automationActivity: defineTable({
+    loanId: v.optional(v.id("loans")),
+    requestId: v.optional(v.id("borrowRequests")),
+    type: v.string(),
+    status: v.union(v.literal("pending"), v.literal("success"), v.literal("failed")),
+    idempotencyKey: v.string(),
+    eventId: v.optional(v.string()),
+    detail: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index("by_loan", ["loanId"])
+    .index("by_request", ["requestId"])
+    .index("by_idempotencyKey", ["idempotencyKey"])
+    .index("by_type", ["type"]),
+});

@@ -1,0 +1,278 @@
+{
+  "name": "LendLoop — Overdue reminders",
+  "nodes": [
+    {
+      "id": "ll000000-0000-4000-8000-000000000101",
+      "name": "Daily schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -560,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 9,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "notes": "Runs once a day at 09:00 (server timezone)."
+    },
+    {
+      "id": "ll000000-0000-4000-8000-000000000102",
+      "name": "Fetch overdue loans",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -340,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "stopWorkflow",
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.CONVEX_SITE_URL + '/api/automation/overdue-loans' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.N8N_SHARED_SECRET }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "notes": "Reads the loans whose due date has passed. Authenticated with the shared secret."
+    },
+    {
+      "id": "ll000000-0000-4000-8000-000000000103",
+      "name": "Split loans",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        -120,
+        0
+      ],
+      "parameters": {
+        "batchSize": 10,
+        "options": {}
+      },
+      "notes": "Processes the loans in small batches so one failure does not abort the whole run. The loop output is index 1; index 0 is the 'done' output."
+    },
+    {
+      "id": "ll000000-0000-4000-8000-000000000104",
+      "name": "Build reminder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        120,
+        -60
+      ],
+      "parameters": {
+        "jsCode": "// Build one reminder per overdue loan.\n//\n// The idempotency key is deterministic: `<loanId>:reminder:<YYYY-MM-DD>`.\n// Convex stores one activity row per key, so running the workflow twice in\n// the same day can never produce two reminders for the same loan.\nconst response = $input.first().json;\nconst loans = response.loans ?? [];\n\nconst today = new Date().toISOString().slice(0, 10);\n\nreturn loans.map((loan) => ({\n  json: {\n    loanId: loan.loanId,\n    borrowerId: loan.borrowerId,\n    dueDate: loan.dueDate,\n    toolName: loan.toolName,\n    idempotencyKey: `${loan.loanId}:reminder:${today}`,\n    eventId: `reminder:${loan.loanId}:${today}`,\n    message: `Reminder: \"${loan.toolName ?? 'the item'}\" was due on ${new Date(loan.dueDate).toISOString().slice(0, 10)}.`,\n  },\n}));"
+      },
+      "notes": "Creates a deterministic idempotency key per loan per day."
+    },
+    {
+      "id": "ll000000-0000-4000-8000-000000000105",
+      "name": "Send reminder",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        360,
+        -60
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL + '/api/automation/notify' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.N8N_SHARED_SECRET }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { type: 'loan.reminder_sent', recipientId: $json.borrowerId, eventId: $json.eventId, message: $json.message } }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "notes": "Sends the reminder. Swap the Convex endpoint for a real email provider in production."
+    },
+    {
+      "id": "ll000000-0000-4000-8000-000000000106",
+      "name": "Record reminder",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        600,
+        -120
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL + '/api/automation/activity' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.N8N_SHARED_SECRET }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { type: 'loan.reminder_sent', status: 'success', idempotencyKey: $json.idempotencyKey, loanId: $json.loanId, eventId: $json.eventId, detail: 'Reminder sent' } }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "notes": "Writes the activity back. Convex updates the existing row when the key repeats."
+    },
+    {
+      "id": "ll000000-0000-4000-8000-000000000107",
+      "name": "Record failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        600,
+        60
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL + '/api/automation/activity' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.N8N_SHARED_SECRET }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { type: 'loan.reminder_sent', status: 'failed', idempotencyKey: $json.idempotencyKey + ':failed', loanId: $json.loanId, eventId: $json.eventId, detail: 'Reminder delivery failed' } }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "notes": "Marks the failure in Convex so it is visible in the dashboard."
+    }
+  ],
+  "connections": {
+    "Daily schedule": {
+      "main": [
+        [
+          {
+            "node": "Fetch overdue loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch overdue loans": {
+      "main": [
+        [
+          {
+            "node": "Split loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split loans": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Build reminder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build reminder": {
+      "main": [
+        [
+          {
+            "node": "Send reminder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send reminder": {
+      "main": [
+        [
+          {
+            "node": "Record reminder",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record reminder": {
+      "main": [
+        []
+      ]
+    },
+    "Record failure": {
+      "main": [
+        []
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

@@ -1,0 +1,289 @@
+{
+  "name": "LendLoop — Request notifications",
+  "nodes": [
+    {
+      "id": "ll000000-0000-4000-8000-000000000001",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -560,
+        0
+      ],
+      "webhookId": "ll000000-0000-4000-8000-0000000000a1",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-events",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "notes": "Receives signed automation events from Convex. Convex signs the raw body bytes with HMAC-SHA256 and sends x-lendloop-signature / x-lendloop-timestamp headers. Raw Body is enabled so the exact signed bytes stay available for verification."
+    },
+    {
+      "id": "ll000000-0000-4000-8000-000000000002",
+      "name": "Verify signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -340,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Verify the HMAC-SHA256 signature and the timestamp window.\n//\n// Convex signs the exact bytes it sends. n8n parses the JSON body into an\n// object, so re-serialising it would change the key order and break the\n// digest. The Webhook node therefore has \"Raw Body\" enabled, which exposes\n// the original bytes as the binary property \"data\"; we hash those bytes.\n//\n// The secret comes from the n8n environment. It is NEVER stored in this\n// workflow file.\nconst crypto = require('crypto');\n\nconst SECRET = $env.AUTOMATION_SIGNING_SECRET;\nconst MAX_AGE_MS = 5 * 60 * 1000;\n\nfunction safeEqual(a, b) {\n  if (a.length !== b.length) return false;\n  let diff = 0;\n  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);\n  return diff === 0;\n}\n\nconst incoming = $input.first().json;\nconst headers = incoming.headers ?? {};\n\nif (!SECRET) {\n  throw new Error('AUTOMATION_SIGNING_SECRET is not configured in n8n.');\n}\n\nconst signatureHeader = headers['x-lendloop-signature'];\nconst timestampHeader = headers['x-lendloop-timestamp'];\n\nif (!signatureHeader || !timestampHeader) {\n  throw new Error('Missing signature or timestamp header.');\n}\n\nconst timestamp = Number(timestampHeader);\nif (!Number.isFinite(timestamp)) {\n  throw new Error('Invalid timestamp header.');\n}\n\nconst now = Date.now();\nif (timestamp > now + 60_000) {\n  throw new Error('Timestamp is in the future.');\n}\nif (now - timestamp > MAX_AGE_MS) {\n  throw new Error('Timestamp is too old (possible replay).');\n}\n\n// Hash the raw request bytes, not a re-serialised object.\nconst raw = await this.helpers.getBinaryDataBuffer(0, 'data');\nconst expected = crypto.createHmac('sha256', SECRET).update(raw).digest('hex');\nconst provided = signatureHeader.startsWith('sha256=')\n  ? signatureHeader.slice('sha256='.length)\n  : signatureHeader;\n\nif (!safeEqual(expected, provided)) {\n  throw new Error('Invalid signature.');\n}\n\nreturn [{ json: { body: incoming.body ?? {} } }];"
+      },
+      "notes": "Verifies the HMAC signature over the raw request bytes and rejects stale timestamps (replay protection)."
+    },
+    {
+      "id": "ll000000-0000-4000-8000-000000000003",
+      "name": "Validate payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -120,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Strict schema validation before any side effect.\n//\n// The payload is deliberately small: an event type, the ids involved and the\n// recipient. No descriptions, no email addresses, no free-text messages.\nconst body = $input.first().json.body ?? {};\n\nconst ALLOWED_TYPES = [\n  'request.created',\n  'request.approved',\n  'request.declined',\n  'request.cancelled',\n];\n\nfunction fail(message) {\n  throw new Error(`Invalid payload: ${message}`);\n}\n\nif (typeof body.eventId !== 'string' || body.eventId.length === 0) {\n  fail('missing eventId');\n}\nif (!ALLOWED_TYPES.includes(body.type)) {\n  fail(`unknown type \"${body.type}\"`);\n}\nif (typeof body.recipientId !== 'string' || body.recipientId.length === 0) {\n  fail('missing recipientId');\n}\nif (typeof body.occurredAt !== 'number' || !Number.isFinite(body.occurredAt)) {\n  fail('missing occurredAt');\n}\nif (body.requestId !== undefined && typeof body.requestId !== 'string') {\n  fail('invalid requestId');\n}\nif (body.loanId !== undefined && typeof body.loanId !== 'string') {\n  fail('invalid loanId');\n}\nif (body.toolName !== undefined && typeof body.toolName !== 'string') {\n  fail('invalid toolName');\n}\nif (body.toolName !== undefined && body.toolName.length > 80) {\n  fail('toolName too long');\n}\n\n// The idempotency key is derived from the event id, so a retried delivery\n// maps onto the same Convex activity row.\nconst idempotencyKey = `n8n:${body.eventId}`;\n\nreturn [{ json: { body, idempotencyKey } }];"
+      },
+      "notes": "Rejects malformed or unexpected payloads before doing any work."
+    },
+    {
+      "id": "ll000000-0000-4000-8000-000000000004",
+      "name": "Build notification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        100,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Build the minimal notification payload.\n//\n// Only the recipient id and a short human-readable line are sent. The\n// recipient's email address is resolved later, server-side, so it never\n// travels through the automation layer.\n//\n// The request and loan ids are carried through so the activity written back\n// to Convex can be linked to the entities it belongs to.\nconst { body, idempotencyKey } = $input.first().json;\n\nconst MESSAGES = {\n  'request.created': (b) =>\n    `New request for \"${b.toolName ?? 'your tool'}\".`,\n  'request.approved': (b) =>\n    `Your request for \"${b.toolName ?? 'the tool'}\" was approved.`,\n  'request.declined': (b) =>\n    `Your request for \"${b.toolName ?? 'the tool'}\" was declined.`,\n  'request.cancelled': (b) =>\n    `The request for \"${b.toolName ?? 'the tool'}\" was cancelled.`,\n};\n\nconst message = MESSAGES[body.type](body);\n\nreturn [\n  {\n    json: {\n      type: body.type,\n      recipientId: body.recipientId,\n      eventId: body.eventId,\n      message,\n      idempotencyKey,\n      requestId: body.requestId,\n      loanId: body.loanId,\n    },\n  },\n];"
+      },
+      "notes": "Produces the minimal notification payload."
+    },
+    {
+      "id": "ll000000-0000-4000-8000-000000000005",
+      "name": "Notify user",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        320,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL + '/api/automation/notify' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.N8N_SHARED_SECRET }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { type: $json.type, recipientId: $json.recipientId, eventId: $json.eventId, message: $json.message } }}",
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "neverError": false
+            }
+          }
+        }
+      },
+      "notes": "Delivers the notification. In this reference implementation the Convex endpoint records a mock delivery; replace it with a real email provider in production."
+    },
+    {
+      "id": "ll000000-0000-4000-8000-000000000006",
+      "name": "Record success",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        540,
+        -120
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL + '/api/automation/activity' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.N8N_SHARED_SECRET }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { type: $json.type, status: 'success', idempotencyKey: $json.idempotencyKey, requestId: $json.requestId, loanId: $json.loanId, eventId: $json.eventId, detail: 'Notification delivered' } }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "notes": "Writes the outcome back to Convex. The idempotency key makes retries safe."
+    },
+    {
+      "id": "ll000000-0000-4000-8000-000000000007",
+      "name": "Record failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        540,
+        120
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL + '/api/automation/activity' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.N8N_SHARED_SECRET }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { type: $json.type, status: 'failed', idempotencyKey: $json.idempotencyKey + ':failed', requestId: $json.requestId, loanId: $json.loanId, eventId: $json.eventId, detail: 'Notification delivery failed' } }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "notes": "Marks the failure in Convex so it is visible in the dashboard."
+    },
+    {
+      "id": "ll000000-0000-4000-8000-000000000008",
+      "name": "Respond",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        760,
+        0
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true, eventId: $json.eventId } }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify signature": {
+      "main": [
+        [
+          {
+            "node": "Validate payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate payload": {
+      "main": [
+        [
+          {
+            "node": "Build notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build notification": {
+      "main": [
+        [
+          {
+            "node": "Notify user",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify user": {
+      "main": [
+        [
+          {
+            "node": "Record success",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record success": {
+      "main": [
+        [
+          {
+            "node": "Respond",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record failure": {
+      "main": [
+        [
+          {
+            "node": "Respond",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
