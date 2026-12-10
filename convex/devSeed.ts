@@ -137,6 +137,10 @@ export const seedRequestForTool = internalMutation({
   args: {
     toolId: v.id("tools"),
     borrowerClerkId: v.optional(v.string()),
+    /** How many days from now the request starts. */
+    startOffsetDays: v.optional(v.number()),
+    /** How many days the request runs for. */
+    durationDays: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
     if (env.ALLOW_DEV_SEEDING !== "true") {
@@ -158,12 +162,15 @@ export const seedRequestForTool = internalMutation({
     const now = Date.now();
     const day = 24 * 60 * 60 * 1000;
 
+    const startOffset = args.startOffsetDays ?? 1;
+    const duration = args.durationDays ?? 3;
+
     const requestId = await ctx.db.insert("borrowRequests", {
       toolId: tool._id,
       borrowerId: borrower,
       lenderId: tool.ownerId,
-      startDate: now + day,
-      endDate: now + 4 * day,
+      startDate: now + startOffset * day,
+      endDate: now + (startOffset + duration) * day,
       status: "pending",
       message: "A seeded request used to exercise the approval flow.",
       createdAt: now,
@@ -238,6 +245,42 @@ export const seedOverdueLoans = internalMutation({
     }
 
     return { loanIds };
+  },
+});
+
+/**
+ * Clear the stored tool statuses that are now derived.
+ *
+ * The tool's availability used to be a stored field, which went stale: a
+ * loan that ended left the tool marked `lent`, and a future booking
+ * overwrote the status of a tool somebody else was holding. The status is
+ * now derived from the loans at read time, so the stored value is only
+ * meaningful for `unavailable` — the one status a user may set by hand.
+ *
+ * This migration clears the rest.
+ */
+export const migrateDerivedToolStatus = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    if (env.ALLOW_DEV_SEEDING !== "true") {
+      throw new Error(
+        "Dev seeding is disabled. Set ALLOW_DEV_SEEDING=true on the deployment to enable it.",
+      );
+    }
+
+    const now = Date.now();
+    const tools = await ctx.db.query("tools").collect();
+    let cleared = 0;
+
+    for (const tool of tools) {
+      if (tool.status === undefined || tool.status === "unavailable") {
+        continue;
+      }
+      await ctx.db.patch(tool._id, { status: undefined, updatedAt: now });
+      cleared++;
+    }
+
+    return { cleared };
   },
 });
 

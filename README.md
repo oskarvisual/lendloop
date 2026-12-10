@@ -367,10 +367,29 @@ Rules enforced server-side (never in the UI):
 
 Two details worth spelling out:
 
-- **Availability is derived, not set.** `lent` and `reserved` describe the
-  relationship between a tool and a loan, so they are computed when a loan is
-  approved or returned. A user can only mark a tool `available` or
-  `unavailable`, and only when no loan holds it.
+- **Availability is derived, not stored.** A tool can have several loans at
+  once — lent to one person now, booked for another next week — so a single
+  stored field cannot describe it. The status is computed from the loans at
+  read time (`convex/lib/toolStatus.ts`):
+
+  | Status       | Meaning                                                      |
+  | ------------ | ------------------------------------------------------------ |
+  | `lent`       | a loan is running right now (`startDate <= now <= dueDate`)   |
+  | `reserved`   | a loan exists but has not started yet                         |
+  | `available`  | no loan holds it                                             |
+  | `unavailable`| the owner marked it unavailable                                |
+
+  A running loan takes precedence over a future booking, so a tool that is
+  lent now and reserved for later is `lent`. `unavailable` is the only status
+  that is stored, because it is a choice by the owner rather than a fact
+  about the loans; everything else is derived and therefore cannot go stale.
+
+  Deriving it means there is no transition to schedule: a booking that
+  starts tomorrow becomes `lent` on the day without anything having to run,
+  and a tool becomes `available` the moment its last loan is closed.
+
+  A user can only mark a tool `available` or `unavailable`, and only when no
+  loan holds or has booked it.
 - **Either party can close a loan.** The borrower marks it when they hand the
   tool back; the lender can also close it, so an unresponsive borrower cannot
   keep a loan open forever.
@@ -389,6 +408,14 @@ not overlap.
 So a tool can be lent this weekend and booked for a week in June, and both
 requests can be pending at the same time. Two requests for the *same* weekend
 cannot.
+
+> **The overlap check is a real conjunction.** Convex filter expressions are
+> plain objects, so `q.lte(...) && q.gte(...)` evaluates to the *second*
+> expression — the first condition is silently dropped. The check uses
+> `q.and(...)`, which is the only way to combine two conditions. Getting
+> this wrong would let a future booking block an earlier, non-overlapping
+> one. There is a regression test for it in
+> `tests/filterExpressions.test.ts`.
 
 This is a deliberate simplification. A richer model — a queue of requests per
 date range, partial overlaps, a waitlist — would be a product change, not a
@@ -490,13 +517,48 @@ the cron never fires, so without the self-scheduling fallback an orphaned
 event would sit there forever. The chain is (re)started from every event
 emission, so it comes back up after a deployment restart.
 
+**The two drivers do not both keep a chain alive.** The cron passes
+`reschedule: false`; the self-scheduled run passes `reschedule: true`. If the
+cron run also rescheduled itself, every cron tick would start *another*
+perpetual chain and the number of chains would grow without bound. Exactly
+one of them is active at a time.
+
 Both drivers only ever *schedule* an attempt. The attempt takes the lease, and
 the lease token guards the completion, so two runs cannot both deliver the
 same event: the second finds the lease held and stops.
 
+The expired leases are found with a `(state, leaseExpiresAt)` index, so the
+sweeper seeks **straight to** them. Reading the first N pending claims and
+filtering them in memory would hide an expired claim behind a batch of live
+ones, and it could be deferred over and over under load.
+
 **When an event gives up**, it moves to the terminal `failed` state. That is
-what stops the sweeper from re-driving an event forever. The payload stays on
-the claim, so the event is still recoverable by hand.
+what stops the sweeper from re-driving an event forever.
+
+A terminal claim cannot be reopened by the ordinary path: `claimDelivery`
+refuses a `failed` claim, so re-sending the same payload does nothing. That
+is deliberate — an ordinary retry must not be able to reopen a terminal
+state — but it means recovery needs its own operation.
+
+### Requeueing a failed delivery
+
+`deliveryAdmin.requeueFailedDelivery` is the admin-only recovery path:
+
+```ts
+// convex/deliveryAdmin.ts
+await api.deliveryAdmin.requeueFailedDelivery({ eventId });
+```
+
+It moves the claim back to `released` and schedules a fresh attempt, in one
+mutation. The attempt number keeps counting up, so the backoff grows rather
+than resetting — a requeued event that fails again is visibly further along.
+
+The event id is unchanged, so the operation stays deduplicated: if the
+notification already went out and only the *response* was lost, the requeued
+attempt returns the stored result instead of notifying again.
+
+It is **admin-only** on purpose: reopening a terminal state is a deliberate
+act, not something the delivery pipeline may do on its own.
 
 ### The two windows: signature freshness vs. operation idempotency
 
@@ -688,6 +750,9 @@ npm run lint
 | `tests/convex.integration.test.ts` | Tool ownership, the request lifecycle, role checks, admin permissions, the public payload shape, overlapping bookings. |
 | `tests/automation.test.ts`         | Activity write-back, idempotent replay, invalid ids, `null` tolerance. |
 | `tests/replay.test.ts`             | The delivery lease: terminal states, expired leases, lease ownership, the atomic release-and-schedule, the sweeper's search. |
+| `tests/reservations.test.ts`       | Overlapping bookings, non-overlapping bookings, the derived tool status, the `lent`/`reserved` precedence. |
+| `tests/filterExpressions.test.ts`  | A Convex filter expression is not a boolean: `a && b` is `b`, so the conditions must be combined with `q.and(...)`. |
+| `tests/sweeperScheduling.test.ts`  | The cron does not start a chain, the self-scheduled run does, at most one chain exists, and an expired lease is found behind a batch of live ones. |
 | `tests/operationResults.test.ts`   | The effect and its result are written together; a repeat replays the result; the retention window outlives the signature window. |
 | `tests/operationResults.test.ts`   | The effect and its result are written together; a repeat replays the result. |
 
@@ -757,6 +822,10 @@ delivering what it finds, and the sweeper chain being self-sustaining.
 | A failed delivery is retried                               | Point the webhook at a dead port ⇒ the lease is released and a later attempt is accepted. |
 | An orphaned delivery is recovered                          | Release a lease without scheduling a retry ⇒ the sweeper finds it and delivers it. |
 | An event that gave up is not retried                      | Exhaust the attempts ⇒ the claim is terminal and the sweeper ignores it. |
+| A failed delivery can be requeued by an admin             | `deliveryAdmin.requeueFailedDelivery` ⇒ the claim reopens and the event delivers. |
+| The cron does not start a second sweep chain              | Run the sweep with `reschedule: false` ⇒ no new sweep is queued. |
+| A future booking does not block an earlier one            | Book next month, then book this week ⇒ both are approved. |
+| The catalogue reflects the loans                          | Approve a future booking ⇒ the tool is `reserved`, not `available`. |
 | The same loan is not reminded twice in a day              | Run the reminder workflow twice ⇒ one activity row per loan.     |
 
 ### End-to-end check
@@ -877,7 +946,8 @@ deployment. Before going live, address at least the following.
   locally. That is why the sweeper also schedules its own next run — without
   that, an orphaned event would sit there forever on a self-hosted
   deployment. On Convex Cloud both drivers run, and they are safe to run
-  together because the lease serialises the actual delivery.
+  together because the lease serialises the actual delivery. The cron passes
+  `reschedule: false` so that it does not start a second chain.
 - **Delivery is not exactly-once.** The lease stops two Convex attempts from
   delivering at the same time, but it cannot stop n8n from processing a
   webhook whose response Convex never saw. The write-back is safe; the
@@ -919,8 +989,14 @@ deployment. Before going live, address at least the following.
   named `convex`. `ConvexProviderWithClerk` picks the right one
   automatically. See `convex/auth.config.ts`.
 - **Overlapping bookings are rejected, not queued.** Two requests for the
-  same tool whose date ranges overlap cannot both exist. A queue of requests
-  per date range would be a product change, not a bug fix.
+  same tool whose date ranges overlap cannot both exist. Non-overlapping
+  ranges are allowed, so a tool can be lent now and booked for later at the
+  same time. A queue of requests per date range would be a product change,
+  not a bug fix.
+- **The tool's availability is derived, not stored.** That is what keeps it
+  from going stale, but it means the catalogue reads the loans for every
+  tool. At a community's scale that is fine; at a larger one, the listings
+  would need a denormalised availability field kept in step by a trigger.
 
 ---
 
@@ -941,6 +1017,7 @@ convex/
   deliverySchedule.ts    the atomic release-and-schedule mutation
   deliveryClaims.ts      the delivery lease: claim, complete, state, recover
   deliverySweeper.ts     re-drives orphaned deliveries (cron + self-scheduled)
+  deliveryAdmin.ts       admin-only requeue of a failed delivery
   crons.ts               the periodic sweep
   operationResults.ts    the effect and its result, written together
   seenEventIds.ts        replay protection for inbound requests
@@ -952,6 +1029,7 @@ convex/
     rules.ts             validation, normalisation, business rules
     dates.ts             timezone-aware calendar days
     timezone.ts          the configured loan timezone
+    toolStatus.ts        the availability derived from a tool's loans
     signing.ts           canonical JSON and HMAC
     signedRequest.ts     the shared request-signing scheme
     events.ts            event construction and delivery

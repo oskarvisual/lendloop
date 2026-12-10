@@ -136,11 +136,13 @@ describe("tool ownership", () => {
       alice.mutation(api.tools.updateTool, { toolId, status: "reserved" }),
     ).rejects.toThrow(/follows its loan/i);
 
-    // `available` is allowed by the vocabulary, but a tool that is on loan
-    // cannot be made available until the loan is closed.
+    // `available` is allowed by the vocabulary, but a tool that is booked
+    // cannot be made available until the booking is closed. The loan starts
+    // tomorrow, so the tool is `reserved` rather than `lent` — the message
+    // says so.
     await expect(
       alice.mutation(api.tools.updateTool, { toolId, status: "available" }),
-    ).rejects.toThrow(/on loan/i);
+    ).rejects.toThrow(/already booked/i);
 
     // Closing the loan frees it again.
     await alice.mutation(api.loans.markReturned, { loanId });

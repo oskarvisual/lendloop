@@ -260,14 +260,20 @@ export const approveRequest = mutation({
     //
     // The check and the insert happen in the same transaction, so two
     // approvals racing on the same dates cannot both succeed.
+    //
+    // The two range conditions are combined with `q.and(...)`, **not** with
+    // `&&`. A Convex `Expression` is a plain object, so `a && b` evaluates to
+    // `b`: the first condition would be silently dropped and a future
+    // booking would block an earlier, non-overlapping one.
     const overlapping = await ctx.db
       .query("loans")
       .withIndex("by_tool", (q) => q.eq("toolId", request.toolId))
       .filter((q) => q.eq(q.field("status"), "active"))
-      .filter(
-        (q) =>
-          q.lte(q.field("startDate"), request.endDate) &&
+      .filter((q) =>
+        q.and(
+          q.lte(q.field("startDate"), request.endDate),
           q.gte(q.field("dueDate"), request.startDate),
+        ),
       )
       .first();
     assertRule(
@@ -295,14 +301,12 @@ export const approveRequest = mutation({
       updatedAt: now,
     });
 
-    // The tool's status follows the loan. A loan that has not started yet
-    // leaves the tool `reserved`; once it is under way the tool is `lent`.
-    // Deriving it here keeps the listing and the loan from contradicting
-    // each other.
-    await ctx.db.patch(tool._id, {
-      status: request.startDate <= now ? "lent" : "reserved",
-      updatedAt: now,
-    });
+    // The tool's status is **derived** from its loans at read time, so
+    // there is nothing to write here. Writing it would leave a stale value
+    // behind: a loan that starts tomorrow makes the tool `reserved`, and
+    // nothing would flip it to `lent` when the day arrives.
+    //
+    // See `lib/toolStatus.ts`.
 
     // Notify the borrower that their request was approved.
     await emitEvent(ctx, {

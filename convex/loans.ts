@@ -142,24 +142,13 @@ export const markReturned = mutation({
       updatedAt: now,
     });
 
-    // Free the tool for the next borrower. If another loan still holds it
-    // (for example a later reservation), the tool stays with that loan
-    // instead of being made available twice.
-    const tool = await ctx.db.get(loan.toolId);
-    if (tool !== null) {
-      const remaining = await ctx.db
-        .query("loans")
-        .withIndex("by_tool", (q) => q.eq("toolId", loan.toolId))
-        .filter((q) => q.eq(q.field("status"), "active"))
-        .first();
-
-      if (remaining === null) {
-        await ctx.db.patch(tool._id, {
-          status: "available",
-          updatedAt: now,
-        });
-      }
-    }
+    // The tool's status is **derived** from its loans at read time, so
+    // there is nothing to recalculate here. A tool with another active loan
+    // stays `lent`; one with only a future booking stays `reserved`; one
+    // with no loans becomes `available`. Deriving it means none of those
+    // cases can be forgotten.
+    //
+    // See `lib/toolStatus.ts`.
 
     return { ok: true };
   },

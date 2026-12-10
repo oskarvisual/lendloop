@@ -93,9 +93,11 @@ export const claimDelivery = internalMutation({
           leaseToken: args.leaseToken,
           claimedAt: now,
           expiresAt: now + DELIVERY_LEASE_MS,
+          leaseExpiresAt: now + DELIVERY_LEASE_MS,
           // Keep the stored event if this claim did not carry one, so a
           // recovery attempt never loses the payload.
           ...(args.event !== undefined ? { event: args.event } : {}),
+          updatedAt: now,
         });
         return {
           claimed: true,
@@ -115,8 +117,10 @@ export const claimDelivery = internalMutation({
       leaseToken: args.leaseToken,
       claimedAt: now,
       expiresAt: now + DELIVERY_LEASE_MS,
+      leaseExpiresAt: now + DELIVERY_LEASE_MS,
       event: args.event,
       createdAt: now,
+      updatedAt: now,
     });
 
     return { claimed: true, state: "pending" as DeliveryState };
@@ -169,6 +173,7 @@ export const completeDelivery = internalMutation({
       // A released lease is immediately available to the next attempt.
       expiresAt: args.state === "released" ? now : existing.expiresAt,
       ...(args.state === "failed" ? { gaveUpAt: now } : {}),
+      updatedAt: now,
     });
 
     return { updated: true, state: args.state };
@@ -211,6 +216,7 @@ export const abandonUndeliverableClaim = internalMutation({
       completedAt: now,
       gaveUpAt: now,
       expiresAt: now,
+      updatedAt: now,
     });
 
     return { updated: true, state: "failed" };
@@ -290,17 +296,23 @@ export const findRecoverableDeliveries = internalQuery({
     }
 
     // A pending lease whose owner died is recoverable once it expires.
-    const pending = await ctx.db
+    //
+    // The query seeks **straight to the expired leases** with the
+    // `(state, leaseExpiresAt)` index, rather than reading the first N
+    // pending claims and filtering them in memory. The old form could hide
+    // an expired claim behind a batch of live ones: if the first 50 pending
+    // claims were all still running, an expired claim further down would
+    // never be examined, and it could be deferred over and over under load.
+    const expired = await ctx.db
       .query("deliveryClaims")
-      .withIndex("by_state", (q) => q.eq("state", "pending"))
+      .withIndex("by_state_and_leaseExpiry", (q) =>
+        q
+          .eq("state", "pending")
+          .lt("leaseExpiresAt", now),
+      )
       .take(limit);
 
-    for (const row of pending) {
-      const claimedAt = row.claimedAt ?? 0;
-      if (now <= claimedAt + DELIVERY_LEASE_MS) {
-        // The lease is still live: its owner may well be running.
-        continue;
-      }
+    for (const row of expired) {
       recoverable.push({
         eventId: row.eventId,
         state: "pending",

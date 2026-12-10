@@ -217,15 +217,32 @@ export default defineSchema({
     claimedAt: v.optional(v.number()),
     /** When the lease expires and another attempt may take it. */
     expiresAt: v.optional(v.number()),
+    /**
+     * When the **lease** expires, as an absolute instant.
+     *
+     * `expiresAt` is the lease expiry too, but it is rewritten to `now` when
+     * the lease is released, so it cannot be used to find the *expired*
+     * leases. This field is only ever the lease expiry, which is what makes
+     * the `by_state_and_leaseExpiry` index usable: the sweeper seeks
+     * straight to the expired leases instead of scanning the first N
+     * pending ones and filtering them in memory.
+     */
+    leaseExpiresAt: v.optional(v.number()),
     completedAt: v.optional(v.number()),
     /** The event to deliver, so an orphaned lease can be recovered. */
     event: v.optional(v.any()),
     /** Set when the attempts were exhausted, so the sweeper stops. */
     gaveUpAt: v.optional(v.number()),
     createdAt: v.number(),
+    updatedAt: v.optional(v.number()),
   })
     .index("by_eventId", ["eventId"])
-    .index("by_state", ["state"]),
+    .index("by_state", ["state"])
+    // Lets the sweeper seek straight to the leases that have expired,
+    // instead of reading the first N pending claims and filtering them in
+    // memory — which used to hide an expired claim behind a batch of live
+    // ones.
+    .index("by_state_and_leaseExpiry", ["state", "leaseExpiresAt"]),
 
   /**
    * Results of completed automation operations.

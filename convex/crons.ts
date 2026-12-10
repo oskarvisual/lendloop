@@ -18,7 +18,10 @@ crons.interval(
   "sweep orphaned deliveries",
   { minutes: 1 },
   internal.deliverySweeper.sweepDeliveries,
-  {},
+  // `reschedule: false`: the cron is already a periodic driver. If the cron
+  // run also scheduled the next run, every cron tick would start another
+  // perpetual chain and the number of chains would grow without bound.
+  { reschedule: false },
 );
 
 export default crons;

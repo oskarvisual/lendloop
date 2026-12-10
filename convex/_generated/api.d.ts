@@ -11,6 +11,7 @@
 import type * as automation from "../automation.js";
 import type * as crons from "../crons.js";
 import type * as delivery from "../delivery.js";
+import type * as deliveryAdmin from "../deliveryAdmin.js";
 import type * as deliveryAttempt from "../deliveryAttempt.js";
 import type * as deliveryClaims from "../deliveryClaims.js";
 import type * as deliverySchedule from "../deliverySchedule.js";
@@ -26,6 +27,7 @@ import type * as lib_signedRequest from "../lib/signedRequest.js";
 import type * as lib_signing from "../lib/signing.js";
 import type * as lib_timezone from "../lib/timezone.js";
 import type * as lib_toolNames from "../lib/toolNames.js";
+import type * as lib_toolStatus from "../lib/toolStatus.js";
 import type * as loans from "../loans.js";
 import type * as operationResults from "../operationResults.js";
 import type * as requests from "../requests.js";
@@ -43,6 +45,7 @@ declare const fullApi: ApiFromModules<{
   automation: typeof automation;
   crons: typeof crons;
   delivery: typeof delivery;
+  deliveryAdmin: typeof deliveryAdmin;
   deliveryAttempt: typeof deliveryAttempt;
   deliveryClaims: typeof deliveryClaims;
   deliverySchedule: typeof deliverySchedule;
@@ -58,6 +61,7 @@ declare const fullApi: ApiFromModules<{
   "lib/signing": typeof lib_signing;
   "lib/timezone": typeof lib_timezone;
   "lib/toolNames": typeof lib_toolNames;
+  "lib/toolStatus": typeof lib_toolStatus;
   loans: typeof loans;
   operationResults: typeof operationResults;
   requests: typeof requests;

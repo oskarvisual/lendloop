@@ -72,24 +72,38 @@ export const sweepDeliveries = internalAction({
   args: {
     now: v.optional(v.number()),
     limit: v.optional(v.number()),
-    /** Set to false when this run was triggered by the cron. */
+    /**
+     * Whether this run should schedule the next one.
+     *
+     * `true` (the default) keeps the self-scheduling chain alive. The cron
+     * passes `false`, because the cron is already a periodic driver: if the
+     * cron also rescheduled itself, every cron run would start a *second*
+     * perpetual chain, and the number of chains would grow without bound.
+     *
+     * So: the cron drives the sweep on its own schedule, and the
+     * self-scheduled chain is a fallback for deployments whose cron does not
+     * run. Exactly one of them is active at a time.
+     */
     reschedule: v.optional(v.boolean()),
   },
   handler: async (ctx, args): Promise<SweepOutcome> => {
     const now = args.now ?? Date.now();
     const limit = args.limit ?? 50;
+    const shouldReschedule = args.reschedule !== false;
 
-    // Schedule the next sweep first, so a failure in this run does not stop
-    // the sweeper from running again.
-    //
-    // `ctx.scheduler.runAfter` from an action is not atomic with the action,
-    // but that is fine here: the only thing that would be lost is one sweep
-    // interval, and the next one picks it up.
-    await ctx.scheduler.runAfter(
-      SWEEP_INTERVAL_MS,
-      internal.deliverySweeper.sweepDeliveries,
-      { reschedule: false },
-    );
+    if (shouldReschedule) {
+      // Schedule the next sweep first, so a failure in this run does not
+      // stop the sweeper from running again.
+      //
+      // `ctx.scheduler.runAfter` from an action is not atomic with the
+      // action, but that is fine here: the only thing that would be lost is
+      // one sweep interval, and the next one picks it up.
+      await ctx.scheduler.runAfter(
+        SWEEP_INTERVAL_MS,
+        internal.deliverySweeper.sweepDeliveries,
+        { reschedule: true },
+      );
+    }
 
     const recoverable = await ctx.runQuery(
       internal.deliveryClaims.findRecoverableDeliveries,
@@ -147,13 +161,13 @@ export const sweepDeliveries = internalAction({
  * Make sure the sweeper is running.
  *
  * The sweeper schedules its own next run, so the chain only has to be
- * started once. It is started from two places, because neither is reliable
- * on its own:
+ * started once. It is started from `emitEvent`, so the chain comes back up
+ * after a deployment restart.
  *
- *  - `ensureSweeperRunning` is called whenever an event is emitted, so the
- *    chain comes back up after a deployment restart.
- *  - The cron job in `convex/crons.ts` starts it too, on deployments whose
- *    cron runner is active.
+ * The cron job in `convex/crons.ts` does **not** start a chain: the cron
+ * runs the sweep on its own schedule and passes `reschedule: false`, so the
+ * two drivers never both keep a chain alive. Exactly one of them is active
+ * at a time.
  *
  * The "is it already running?" check keeps the chain from being duplicated:
  * if a sweep is already scheduled within the next interval, nothing is
@@ -169,9 +183,15 @@ export const ensureSweeperRunning = internalMutation({
     const scheduled = await ctx.db.system.query("_scheduled_functions").collect();
 
     const now = Date.now();
+    // The scheduled function's name is the module path plus the export. The
+    // extension is not guaranteed — the deployment records
+    // `deliverySweeper.js:sweepDeliveries` while the in-memory test runtime
+    // records `deliverySweeper:sweepDeliveries` — so the check matches on
+    // the parts that are always there.
     const isSweep = (row: { name?: string; scheduledTime?: number }) =>
       typeof row.name === "string" &&
-      row.name.includes("deliverySweeper.js:sweepDeliveries");
+      row.name.includes("deliverySweeper") &&
+      row.name.includes("sweepDeliveries");
 
     const nextSweep = scheduled
       .filter(isSweep)
@@ -187,7 +207,9 @@ export const ensureSweeperRunning = internalMutation({
     await ctx.scheduler.runAfter(
       SWEEP_INTERVAL_MS,
       internal.deliverySweeper.sweepDeliveries,
-      { reschedule: false },
+      // `reschedule: true`: this starts the self-sustaining chain. The cron
+      // does not start a chain, because it is already a periodic driver.
+      { reschedule: true },
     );
 
     return { started: true };
