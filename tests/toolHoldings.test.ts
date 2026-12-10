@@ -101,6 +101,92 @@ describe("a loan holds the tool until it is returned", () => {
   });
 });
 
+describe("booking a tool that has not been returned", () => {
+  it("blocks every later range while the loan is overdue", async () => {
+    const { t, alice, bob } = setup();
+
+    const { toolId } = await alice.mutation(api.tools.createTool, {
+      name: "Drill",
+      category: "power-tools",
+    });
+
+    // Bob acts first, so his user row exists (it is created lazily on his
+    // first authenticated call).
+    await bob.mutation(api.requests.createRequest, {
+      toolId,
+      startDate: "2099-01-02",
+      endDate: "2099-01-08",
+    });
+
+    // A loan that started in the past and is due in the past: it is
+    // overdue, and it has not been returned. Alice owns the tool and Bob
+    // borrowed it, so Alice is the lender.
+    const owner = await t.run(async (ctx) => {
+      return ctx.db
+        .query("users")
+        .filter((q) => q.eq(q.field("clerkId"), "clerk_alice"))
+        .first();
+    });
+    const borrower = await t.run(async (ctx) => {
+      return ctx.db
+        .query("users")
+        .filter((q) => q.eq(q.field("clerkId"), "clerk_bob"))
+        .first();
+    });
+
+    const loan = await t.run(async (ctx) => {
+      const request = await ctx.db.insert("borrowRequests", {
+        toolId,
+        borrowerId: borrower!._id,
+        lenderId: owner!._id,
+        startDate: Date.now() - 10 * day,
+        endDate: Date.now() - 2 * day,
+        status: "approved",
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      return ctx.db.insert("loans", {
+        toolId,
+        requestId: request,
+        lenderId: owner!._id,
+        borrowerId: borrower!._id,
+        startDate: Date.now() - 10 * day,
+        dueDate: Date.now() - 2 * day,
+        status: "active",
+        createdAt: 1,
+        updatedAt: 1,
+      });
+    });
+
+    // The tool is still lent: the borrower has it.
+    const tool = await alice.query(api.tools.getTool, { toolId });
+    expect(tool?.status).toBe("lent");
+
+    // A request for a range well after the due date is refused: we do not
+    // know when the tool comes back.
+    await expect(
+      bob.mutation(api.requests.createRequest, {
+        toolId,
+        startDate: "2099-06-01",
+        endDate: "2099-06-08",
+      }),
+    ).rejects.toThrow(/has not been returned yet/i);
+
+    // Once it is returned, the tool can be booked again.
+    await alice.mutation(api.loans.markReturned, { loanId: loan });
+
+    const after = await alice.query(api.tools.getTool, { toolId });
+    expect(after?.status).toBe("available");
+
+    const { requestId } = await bob.mutation(api.requests.createRequest, {
+      toolId,
+      startDate: "2099-06-01",
+      endDate: "2099-06-08",
+    });
+    expect(requestId).toBeTruthy();
+  });
+});
+
 describe("requesting an unavailable tool", () => {
   it("is refused by the backend, not only by the UI", async () => {
     const { alice, bob } = setup();

@@ -405,6 +405,13 @@ Two details worth spelling out:
   (`convex/lib/clock.ts`), rounded down to the minute so the query cache
   stays warm; when the argument changes, the subscription re-runs.
 
+  The time is read with `useSyncExternalStore`, whose **server snapshot** is
+  `undefined`. That matters because `cacheComponents` is enabled: Next.js
+  prerenders the route, and a `Date.now()` during a prerender is an
+  *unstable value* — Next.js rejects it with *"Next.js encountered the
+  unstable value `Date.now()` in a Client Component"*. The client takes over
+  on hydration, and the queries wait for it (the `"skip"` sentinel).
+
   A user can only mark a tool `available` or `unavailable`, and only when no
   loan holds or has booked it.
 - **Either party can close a loan.** The borrower marks it when they hand the
@@ -421,6 +428,23 @@ not overlap.
 - Approving a request is refused when an existing **loan** covers any of
   those days. The check and the insert happen in the same transaction, so two
   approvals racing on the same dates cannot both succeed.
+
+**A loan that is overdue and not returned blocks every later range.** The
+rule has three cases, and the distinction matters:
+
+| The loan…                            | Blocks                                              |
+| ------------------------------------ | --------------------------------------------------- |
+| has not started yet                   | the range it covers                                  |
+| is running and is **not yet overdue** | the range it covers — a later range is fine, the tool comes back |
+| is **overdue** and has not been returned | **every** range from its start onwards           |
+
+The third case is why the check cannot simply compare the requested range
+with the loan's due date: an overdue loan's due date is in the past, so a
+range comparison would happily book the tool for next month while it is
+still in the borrower's hands. When a loan is overdue nobody knows when the
+tool comes back, so booking it again would be a promise nobody can keep.
+The refusal says so: *"This tool has not been returned yet, so it cannot be
+booked again."*
 
 So a tool can be lent this weekend and booked for a week in June, and both
 requests can be pending at the same time. Two requests for the *same* weekend
@@ -494,10 +518,12 @@ A daily cron (09:00 server time) starts the run.
 5. Because the key is derived from the day, running the workflow twice in one
    day updates the same row instead of creating a second reminder.
 
-> The workflows are **generated** by the scripts in `scripts/`, not hand-edited.
-> Run `./scripts/build-n8n-workflows.sh` after changing the signing scheme;
-> it starts from the committed base and verifies that the generated
-> JavaScript parses.
+> The workflows are **generated**, not hand-edited. The pristine source is in
+> `n8n/base/` and the output in `n8n/workflows/`; run
+> `./scripts/build-n8n-workflows.sh` after changing either the source or a
+> patch script. The build copies the source, so it cannot discard
+> uncommitted work, and it refuses to run when the source itself has
+> uncommitted changes. It also verifies that the generated JavaScript parses.
 
 ### What is actually guaranteed
 
@@ -789,6 +815,7 @@ npm run lint
 | `tests/sweeperScheduling.test.ts`  | The cron does not start a chain, the self-scheduled run does, at most one chain exists, and an expired lease is found behind a batch of live ones. |
 | `tests/toolHoldings.test.ts`       | A loan holds the tool until it is returned; an unavailable tool refuses requests in Convex; returning a loan emits an event. |
 | `tests/queryClock.test.ts`         | The query time is an argument, rounded to the minute, so a date boundary wakes the subscription. |
+| `tests/toolHoldings.test.ts`       | A loan holds the tool until it is returned; an unavailable tool refuses requests; returning a loan emits an event; an overdue loan blocks every later range. |
 | `tests/operationResults.test.ts`   | The effect and its result are written together; a repeat replays the result; the retention window outlives the signature window. |
 | `tests/operationResults.test.ts`   | The effect and its result are written together; a repeat replays the result. |
 
@@ -859,6 +886,8 @@ delivering what it finds, and the sweeper chain being self-sustaining.
 | An overdue loan still holds the tool                      | Let a loan pass its due date ⇒ the tool is still `lent`, not `available`. |
 | An unavailable tool refuses requests                       | Mark a tool unavailable ⇒ `createRequest` refuses it. |
 | A lent tool can still be requested for other dates        | Open a lent tool ⇒ the request button is enabled. |
+| An overdue, unreturned loan blocks a later booking        | Request a tool with an overdue loan ⇒ `has not been returned yet`. |
+| The production build prerenders                          | `npm run build` ⇒ every page prerenders, no unstable-value error. |
 | A failed delivery is retried                               | Point the webhook at a dead port ⇒ the lease is released and a later attempt is accepted. |
 | An orphaned delivery is recovered                          | Release a lease without scheduling a retry ⇒ the sweeper finds it and delivers it. |
 | An event that gave up is not retried                      | Exhaust the attempts ⇒ the claim is terminal and the sweeper ignores it. |
@@ -1075,11 +1104,14 @@ convex/
     signedRequest.ts     the shared request-signing scheme
     events.ts            event construction and delivery
     toolNames.ts         shared tool-name lookup
-n8n/workflows/
+n8n/base/               the workflow source, copied by the build
+  request-notifications.json
+  overdue-reminders.json
+n8n/workflows/          the generated output — do not edit by hand
   request-notifications.json
   overdue-reminders.json
 scripts/
-  build-n8n-workflows.sh      regenerate the workflows from the committed base
+  build-n8n-workflows.sh      regenerate the workflows from n8n/base/
   reset-n8n.sh                wipe and re-import the local n8n instance
   n8n-setup-owner.mjs         recreate the n8n owner account
   patch-n8n-workflows.mjs     the request-signature verification node

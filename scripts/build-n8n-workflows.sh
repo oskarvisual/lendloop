@@ -44,9 +44,9 @@ fi
 # copies the source, so a half-finished edit to the source would be baked
 # into the generated files without anybody noticing.
 #
-# `--include-untracked` matters: a newly added source file is a change too,
-# and `git diff` alone would not see it.
-if ! git diff --quiet --include-untracked -- "$BASE_DIR" 2>/dev/null; then
+# `git status --porcelain` sees both modified and untracked files, which
+# `git diff` does not.
+if [ -n "$(git status --porcelain -- "$BASE_DIR")" ]; then
   echo "error: $BASE_DIR has uncommitted changes." >&2
   echo "       Commit them first, or finish the edit before building." >&2
   echo >&2

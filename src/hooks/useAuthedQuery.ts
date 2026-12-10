@@ -15,14 +15,21 @@ import { useConvexAuth, useQuery } from "convex/react";
  *
  * The `"skip"` sentinel is the mechanism Convex provides for this; see
  * `OptionalRestArgsOrSkip` in the Convex client types.
+ *
+ * The arguments may also be the sentinel, which is how a caller waits for
+ * something it does not have yet — the current minute, for instance. See
+ * `useRoundedMinute`.
  */
 export function useAuthedQuery<
   Query extends Parameters<typeof useQuery>[0],
   Args extends Record<string, unknown>,
->(query: Query, args: Args) {
+>(
+  query: Query,
+  args: Args | "skip",
+) {
   const { isLoading, isAuthenticated } = useConvexAuth();
 
-  const skip = isLoading || !isAuthenticated;
+  const skip = isLoading || !isAuthenticated || args === "skip";
 
   return useQuery(
     query as never,

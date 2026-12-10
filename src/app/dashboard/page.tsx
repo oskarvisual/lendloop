@@ -80,10 +80,16 @@ function CatalogView() {
   const [category, setCategory] = useState<string | undefined>(undefined);
   // The time is supplied by the client so the subscription re-runs when a
   // loan boundary is crossed. See `useRoundedMinute`.
+  // The time is `undefined` until the client has mounted; the query waits
+  // for it. See `useRoundedMinute`.
   const now = useRoundedMinute();
   const tools = useAuthedQuery(
     api.tools.listTools,
-    category === undefined ? { now } : { category, now },
+    now === undefined
+      ? "skip"
+      : category === undefined
+        ? { now }
+        : { category, now },
   );
 
   return (
@@ -170,8 +176,13 @@ function CatalogView() {
 /* -------------------------------------------------------------------------- */
 
 function MyListingsView() {
+  // The time is `undefined` until the client has mounted; the query waits
+  // for it. See `useRoundedMinute`.
   const now = useRoundedMinute();
-  const tools = useAuthedQuery(api.tools.listMyTools, { now });
+  const tools = useAuthedQuery(
+    api.tools.listMyTools,
+    now === undefined ? "skip" : { now },
+  );
   const deleteTool = useMutation(api.tools.deleteTool);
   const [pendingDelete, setPendingDelete] = useState<{
     id: string;

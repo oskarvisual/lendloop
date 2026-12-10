@@ -53,6 +53,54 @@ export function loanHoldsTool(
 }
 
 /**
+ * Whether a loan blocks a requested date range.
+ *
+ * The rule has three cases, and the distinction between the last two matters:
+ *
+ *  - The loan has not started: it blocks only the range it covers.
+ *  - The loan is running and is **not yet overdue**: it blocks the range it
+ *    covers, but a later range is fine — the tool comes back at the end of
+ *    the loan.
+ *  - The loan is **overdue** and has not been returned: it blocks *every*
+ *    range from its start onwards. We do not know when the tool comes back,
+ *    so booking it for next month would be a promise nobody can keep.
+ *
+ * The last case is why the check cannot simply compare the requested range
+ * with the loan's due date: an overdue loan's due date is in the past, so a
+ * range comparison would let it be booked again.
+ */
+export function loanBlocksRange(
+  loan: Pick<Doc<"loans">, "status" | "startDate" | "dueDate">,
+  rangeStart: number,
+  rangeEnd: number,
+  now: number,
+): boolean {
+  const holds = loanHoldsTool(loan, now);
+
+  if (holds === "released") {
+    return false;
+  }
+
+  if (holds === "not-yet") {
+    // A future booking: it blocks the range it covers.
+    return loan.startDate <= rangeEnd && loan.dueDate >= rangeStart;
+  }
+
+  // The loan is running and has not been returned.
+  const isOverdue = now > loan.dueDate;
+
+  if (isOverdue) {
+    // Nobody knows when the tool comes back, so every later range is
+    // blocked.
+    return loan.startDate <= rangeEnd;
+  }
+
+  // The loan is running but is not yet late. It blocks the range it covers;
+  // a later range is fine because the tool comes back on time.
+  return loan.startDate <= rangeEnd && loan.dueDate >= rangeStart;
+}
+
+/**
  * Derive a tool's availability from its loans.
  *
  * The precedence matters: a tool that is lent *now* is `lent`, even if it is

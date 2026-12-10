@@ -20,8 +20,13 @@ import { formatDate } from "@/lib/dates";
 export default function AdminPage() {
   const me = useAuthedQuery(api.users.me, {});
   const users = useAuthedQuery(api.users.listUsers, {});
+  // The time is `undefined` until the client has mounted; the query waits
+  // for it. See `useRoundedMinute`.
   const now = useRoundedMinute();
-  const tools = useAuthedQuery(api.tools.listAllTools, { now });
+  const tools = useAuthedQuery(
+    api.tools.listAllTools,
+    now === undefined ? "skip" : { now },
+  );
   const loans = useAuthedQuery(api.loans.listAllLoans, {});
   const setUserFlags = useMutation(api.users.setUserFlags);
 

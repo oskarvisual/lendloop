@@ -5,6 +5,7 @@ import { RuleError, assertRule, normalizeText, validateDateRange } from "./lib/r
 import { toolNameMap } from "./lib/toolNames";
 import { loanTimezone } from "./lib/timezone";
 import { emitEvent } from "./lib/events";
+import { loanBlocksRange, loanHoldsTool } from "./lib/toolStatus";
 
 const MESSAGE_MAX = 300;
 
@@ -170,7 +171,12 @@ export const createRequest = mutation({
     const openLoans = await ctx.db
       .query("loans")
       .withIndex("by_tool", (q) => q.eq("toolId", args.toolId))
-      .filter((q) => q.eq(q.field("status"), "active"))
+      .filter((q) =>
+        q.or(
+          q.eq(q.field("status"), "active"),
+          q.eq(q.field("status"), "overdue"),
+        ),
+      )
       .collect();
 
     const openRequests = await ctx.db
@@ -184,16 +190,27 @@ export const createRequest = mutation({
       )
       .collect();
 
+    const now = Date.now();
+
     const overlaps = (start: number, end: number) =>
       start <= range.endDate && end >= range.startDate;
 
+    // A loan blocks a range according to `loanBlocksRange`.
+    //
+    // Comparing against the loan's due date would be wrong: an overdue loan
+    // that has not been returned has a due date in the past, so a range
+    // comparison would happily book the tool for next month while it is
+    // still in the borrower's hands.
     const conflictingLoan = openLoans.find((loan) =>
-      overlaps(loan.startDate, loan.dueDate),
+      loanBlocksRange(loan, range.startDate, range.endDate, now),
     );
     assertRule(
       conflictingLoan === undefined,
       "request_conflict",
-      "This tool is already booked for those dates.",
+      conflictingLoan !== undefined &&
+        loanHoldsTool(conflictingLoan, now) === "held"
+        ? "This tool has not been returned yet, so it cannot be booked again."
+        : "This tool is already booked for those dates.",
     );
 
     const conflictingRequest = openRequests.find((existing) =>
@@ -205,7 +222,6 @@ export const createRequest = mutation({
       "This tool already has a request for those dates.",
     );
 
-    const now = Date.now();
     const requestId = await ctx.db.insert("borrowRequests", {
       toolId: args.toolId,
       borrowerId: user._id,
@@ -274,24 +290,33 @@ export const approveRequest = mutation({
     // `&&`. A Convex `Expression` is a plain object, so `a && b` evaluates to
     // `b`: the first condition would be silently dropped and a future
     // booking would block an earlier, non-overlapping one.
-    const overlapping = await ctx.db
+    // The same rule as when the request was created: a loan blocks a range
+    // from its start until it is **returned**. Comparing against the due
+    // date would let an overdue, unreturned loan be approved for a later
+    // range — the tool is still in the borrower's hands.
+    const now = Date.now();
+    const candidateLoans = await ctx.db
       .query("loans")
       .withIndex("by_tool", (q) => q.eq("toolId", request.toolId))
-      .filter((q) => q.eq(q.field("status"), "active"))
       .filter((q) =>
-        q.and(
-          q.lte(q.field("startDate"), request.endDate),
-          q.gte(q.field("dueDate"), request.startDate),
+        q.or(
+          q.eq(q.field("status"), "active"),
+          q.eq(q.field("status"), "overdue"),
         ),
       )
-      .first();
-    assertRule(
-      overlapping === null,
-      "request_conflict",
-      "This tool is already booked for those dates.",
-    );
+      .collect();
 
-    const now = Date.now();
+    const overlapping = candidateLoans.find((loan) =>
+      loanBlocksRange(loan, request.startDate, request.endDate, now),
+    );
+    assertRule(
+      overlapping === undefined,
+      "request_conflict",
+      overlapping !== undefined &&
+        loanHoldsTool(overlapping, now) === "held"
+        ? "This tool has not been returned yet, so it cannot be booked again."
+        : "This tool is already booked for those dates.",
+    );
 
     const loanId = await ctx.db.insert("loans", {
       toolId: request.toolId,

@@ -5,25 +5,12 @@ import { useParams } from "next/navigation";
 import { useState } from "react";
 import { useMutation } from "convex/react";
 import { useAuthedQuery } from "@/hooks/useAuthedQuery";
-import { useRoundedMinute } from "@/hooks/useRoundedMinute";
+import { useDefaultDateRange, useRoundedMinute } from "@/hooks/useRoundedMinute";
 import { api } from "@convex/_generated/api";
 import { Badge, Button, Card, EmptyState, PageHeading, Skeleton } from "@/components/ui";
 import { StatusMessage } from "@/components/ConfirmDialog";
 import { formatDate } from "@/lib/dates";
 import { CATEGORY_LABELS, type ToolCategory } from "@convex/schema";
-import { dateInputValue } from "@/lib/dates";
-
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-/** Today's date as `YYYY-MM-DD`, used as the minimum for date inputs. */
-function todayInput(): string {
-  return dateInputValue(Date.now());
-}
-
-/** `today` plus `days`, as `YYYY-MM-DD`. */
-function plusDaysInput(days: number): string {
-  return dateInputValue(Date.now() + days * DAY_MS);
-}
 
 
 /**
@@ -35,12 +22,27 @@ export function ToolDetail() {
 
   // The time is supplied by the client so the subscription re-runs when a
   // loan boundary is crossed. See `useRoundedMinute`.
+  //
+  // The time is `undefined` until the client has mounted, because reading
+  // the clock during the prerender would bake an unstable value into the
+  // static HTML. The query is skipped until the time is available.
   const now = useRoundedMinute();
-  const tool = useAuthedQuery(api.tools.getTool, { toolId, now });
+  const tool = useAuthedQuery(
+    api.tools.getTool,
+    now === undefined ? "skip" : { toolId, now },
+  );
   const createRequest = useMutation(api.requests.createRequest);
 
-  const [startDate, setStartDate] = useState(todayInput);
-  const [endDate, setEndDate] = useState(() => plusDaysInput(3));
+  // The dates are filled in on the client, after hydration. Reading the
+  // clock during the render would be an unstable value in the prerender.
+  //
+  // The hook owns the defaults; the component only tracks what the user has
+  // changed, so a default that arrives later does not overwrite an edit.
+  const defaults = useDefaultDateRange();
+  const [editedStart, setEditedStart] = useState<string | null>(null);
+  const [editedEnd, setEditedEnd] = useState<string | null>(null);
+  const startDate = editedStart ?? defaults.startDate;
+  const endDate = editedEnd ?? defaults.endDate;
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{
@@ -168,9 +170,9 @@ export function ToolDetail() {
                   <input
                     type="date"
                     required
-                    min={todayInput()}
+                    min={startDate || undefined}
                     value={startDate}
-                    onChange={(event) => setStartDate(event.target.value)}
+                    onChange={(event) => setEditedStart(event.target.value)}
                     className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm"
                   />
                 </label>
@@ -181,7 +183,7 @@ export function ToolDetail() {
                     required
                     min={startDate}
                     value={endDate}
-                    onChange={(event) => setEndDate(event.target.value)}
+                    onChange={(event) => setEditedEnd(event.target.value)}
                     className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm"
                   />
                 </label>

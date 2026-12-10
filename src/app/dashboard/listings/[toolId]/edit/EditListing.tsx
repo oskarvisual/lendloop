@@ -16,8 +16,13 @@ export function EditListing() {
   const router = useRouter();
   const toolId = params.toolId as never;
 
+  // The time is `undefined` until the client has mounted; the query waits
+  // for it. See `useRoundedMinute`.
   const now = useRoundedMinute();
-  const tool = useAuthedQuery(api.tools.getTool, { toolId, now });
+  const tool = useAuthedQuery(
+    api.tools.getTool,
+    now === undefined ? "skip" : { toolId, now },
+  );
 
   if (tool === undefined) {
     return (

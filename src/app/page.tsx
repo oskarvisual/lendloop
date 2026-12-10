@@ -17,8 +17,13 @@ import { useRoundedMinute } from "@/hooks/useRoundedMinute";
  * history are never sent to anonymous visitors.
  */
 export default function LandingPage() {
+  // The time is `undefined` until the client has mounted; the query waits
+  // for it. See `useRoundedMinute`.
   const now = useRoundedMinute();
-  const tools = useQuery(api.tools.listPublicTools, { now });
+  const tools = useQuery(
+    api.tools.listPublicTools,
+    now === undefined ? "skip" : { now },
+  );
   const [activeCategory, setActiveCategory] = useState<string | null>(null);
 
   const categories = Object.entries(CATEGORY_LABELS) as [
