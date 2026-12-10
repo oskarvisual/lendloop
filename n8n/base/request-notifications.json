@@ -89,7 +89,7 @@
       "retryOnFail": true,
       "maxTries": 3,
       "waitBetweenTries": 2000,
-      "onError": "continueErrorOutput",
+      "onError": "continueRegularExecution",
       "parameters": {
         "method": "POST",
         "url": "={{ $json.signedUrl }}",
@@ -268,6 +268,23 @@
         "responseBody": "={{ { ok: true, eventId: $json.eventId } }}",
         "options": {}
       }
+    },
+    {
+      "id": "ll000000-0000-4000-8000-000000000009",
+      "name": "Respond failure",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        760,
+        220
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, eventId: $json.eventId, error: $('Notify user').first().error?.message ?? 'notification failed' } }}",
+        "options": {
+          "responseCode": 502
+        }
+      }
     }
   ],
   "connections": {
@@ -348,7 +365,7 @@
       "main": [
         [
           {
-            "node": "Respond",
+            "node": "Respond failure",
             "type": "main",
             "index": 0
           }
