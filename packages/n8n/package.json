@@ -1,0 +1,15 @@
+{
+  "name": "@lendloop/n8n",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The LendLoop automation workflows and the local n8n stack.",
+  "scripts": {
+    "n8n:up": "docker compose --env-file ../../.env.local up -d",
+    "n8n:down": "docker compose --env-file ../../.env.local down",
+    "n8n:logs": "docker logs -f lendloop-n8n",
+    "n8n:reset": "bash ../../scripts/reset-n8n.sh",
+    "workflows:build": "bash ../../scripts/build-n8n-workflows.sh",
+    "workflows:activate": "node ../../scripts/n8n-activate-workflows.mjs",
+    "setup": "bash ../../scripts/setup-local.sh"
+  }
+}

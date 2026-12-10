@@ -2,6 +2,7 @@
 
 # dependencies
 /node_modules
+**/node_modules
 /.pnp
 .pnp.*
 .yarn/*
@@ -12,13 +13,15 @@
 
 # testing
 /coverage
+**/coverage
 
 # next.js
-/.next/
+**/.next/
 /out/
 
 # production
 /build
+**/build
 
 # misc
 .DS_Store
@@ -33,6 +36,7 @@ yarn-error.log*
 # env files (can opt-in for committing if needed)
 .env*
 !.env.example
+!**/.env.example
 
 # vercel
 .vercel
@@ -41,3 +45,11 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 .clerk/
+**/.clerk/
+
+# convex
+.convex/
+**/.convex/
+
+# the local n8n and Convex volumes are managed by Docker, not by git
+convex-data/

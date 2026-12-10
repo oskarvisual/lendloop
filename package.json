@@ -2,39 +2,26 @@
   "name": "lendloop",
   "version": "0.1.0",
   "private": true,
+  "description": "Community tool lending: a Next.js + Convex app with n8n automation.",
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
-    "start": "next start",
-    "lint": "eslint",
-    "test": "vitest run",
-    "test:watch": "vitest",
-    "typecheck": "tsc --noEmit",
-    "convex:dev": "convex dev",
-    "n8n:up": "docker compose --env-file .env.local up -d",
-    "n8n:down": "docker compose --env-file .env.local down",
-    "n8n:import": "docker exec lendloop-n8n n8n import:workflow --separate --input=/workflows/",
-    "n8n:logs": "docker logs -f lendloop-n8n"
+    "dev": "npm run dev --workspace @lendloop/app",
+    "build": "npm run build --workspace @lendloop/app",
+    "start": "npm run start --workspace @lendloop/app",
+    "lint": "npm run lint --workspace @lendloop/app",
+    "test": "npm run test --workspace @lendloop/app",
+    "typecheck": "npm run typecheck --workspace @lendloop/app",
+    "convex:dev": "npm run convex:dev --workspace @lendloop/app",
+    "n8n:up": "npm run n8n:up --workspace @lendloop/n8n",
+    "n8n:down": "npm run n8n:down --workspace @lendloop/n8n",
+    "n8n:reset": "npm run n8n:reset --workspace @lendloop/n8n",
+    "n8n:logs": "npm run n8n:logs --workspace @lendloop/n8n",
+    "workflows:build": "npm run workflows:build --workspace @lendloop/n8n",
+    "setup": "npm run setup --workspace @lendloop/n8n"
   },
-  "dependencies": {
-    "@clerk/nextjs": "^7.12.4",
-    "convex": "^1.51.2",
-    "next": "16.5.1",
-    "react": "19.3.1",
-    "react-dom": "19.3.1",
-    "svix": "^2.11.2"
-  },
-  "devDependencies": {
-    "@edge-runtime/vm": "^5.0.0",
-    "@tailwindcss/turbopack": "4.3.3",
-    "@types/node": "^24.19.4",
-    "@types/react": "^19",
-    "@types/react-dom": "^19",
-    "convex-test": "^0.0.76",
-    "eslint": "^10",
-    "eslint-config-next": "16.5.1",
-    "tailwindcss": "4.3.3",
-    "typescript": "^5",
-    "vitest": "^5.1.2"
+  "engines": {
+    "node": ">=20.9.0"
   }
 }

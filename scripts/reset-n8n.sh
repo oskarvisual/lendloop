@@ -11,7 +11,7 @@
 set -euo pipefail
 
 CONTAINER="${N8N_CONTAINER:-lendloop-n8n}"
-COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yml}"
+COMPOSE_FILE="${COMPOSE_FILE:-packages/n8n/docker-compose.yml}"
 ENV_FILE="${ENV_FILE:-.env.local}"
 
 echo "==> recreating the n8n container (wipes the volume)"

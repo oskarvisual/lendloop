@@ -14,15 +14,15 @@
 # kind of silent data loss a build script must not do.
 #
 # So the pristine source now lives in `n8n/base/`, and the build copies it
-# into `n8n/workflows/` before patching. There is nothing to discard: the
+# into `packages/n8n/workflows/` before patching. There is nothing to discard: the
 # source is a separate file, and a local edit to the generated file is simply
 # overwritten by the next build.
 #
 # ## Which file do I edit?
 #
-#  - `n8n/base/*.json` — the **source**. Edit this when the workflow itself
+#  - `packages/n8n/base/*.json` — the **source**. Edit this when the workflow itself
 #    changes (a new node, a new event type in the allow-list).
-#  - `n8n/workflows/*.json` — the **generated output**. Do not edit it by
+#  - `packages/n8n/workflows/*.json` — the **generated output**. Do not edit it by
 #    hand; it is overwritten by every build.
 #  - `scripts/fix-n8n-*.mjs` — the patches. Edit these when a patch needs to
 #    change.
@@ -37,8 +37,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-BASE_DIR="n8n/base"
-OUT_DIR="n8n/workflows"
+BASE_DIR="packages/n8n/base"
+OUT_DIR="packages/n8n/workflows"
 FORCE=0
 
 for arg in "$@"; do
@@ -104,9 +104,9 @@ echo "==> verifying the generated JavaScript parses"
 node -e "
 const fs = require('node:fs');
 let failed = false;
-for (const file of fs.readdirSync('n8n/workflows')) {
+for (const file of fs.readdirSync('packages/n8n/workflows')) {
   if (!file.endsWith('.json')) continue;
-  const workflow = JSON.parse(fs.readFileSync('n8n/workflows/' + file, 'utf8'));
+  const workflow = JSON.parse(fs.readFileSync('packages/n8n/workflows/' + file, 'utf8'));
   for (const node of workflow.nodes) {
     const code = node.parameters?.jsCode;
     if (!code) continue;
