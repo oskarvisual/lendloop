@@ -206,9 +206,17 @@ if [ -z "$CLERK_ISSUER" ] || [ "$CLERK_ISSUER" = "https://replace-me.clerk.accou
   ')"
 fi
 if [ -z "$CLERK_ISSUER" ]; then
-  echo "    WARNING: the Clerk issuer could not be determined." >&2
-  echo "             Set CLERK_JWT_ISSUER_DOMAIN in $ENV_FILE to the" >&2
-  echo "             Frontend API URL of your Clerk instance." >&2
+  # The functions *declare* the issuer, so a deploy without it fails. A
+  # placeholder keeps the setup going: the deployment is then usable for
+  # everything that does not need a signed-in user, and the app says plainly
+  # that the Clerk keys are still missing.
+  echo "    WARNING: the Clerk keys are still the placeholders." >&2
+  echo "             The Clerk issuer could not be determined, so a" >&2
+  echo "             placeholder was set. Sign-in will not work until you" >&2
+  echo "             add your own keys to $ENV_FILE and run this again." >&2
+  echo >&2
+  echo "             See the README, step 3." >&2
+  convex_env CLERK_JWT_ISSUER_DOMAIN "https://replace-me.clerk.accounts.dev"
 else
   convex_env CLERK_JWT_ISSUER_DOMAIN "$CLERK_ISSUER"
   echo "    the Clerk issuer is $CLERK_ISSUER"
