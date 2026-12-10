@@ -87,7 +87,8 @@ describe("validateDateRange", () => {
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.startDate).toBe(Date.parse("2026-12-10T00:00:00.000Z"));
-      expect(result.endDate).toBe(Date.parse("2026-12-12T00:00:00.000Z"));
+      // The end of the last day, so the return day is inclusive.
+      expect(result.endDate).toBe(Date.parse("2026-12-12T23:59:59.999Z"));
     }
   });
 

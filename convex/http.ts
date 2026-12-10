@@ -2,18 +2,37 @@ import { httpRouter } from "convex/server";
 import { httpAction } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { env } from "./_generated/server";
-import { authenticateN8n, exceedsMaxBody } from "./http/auth";
+import { authenticateN8n, exceedsMaxBody, type AuthContext } from "./http/auth";
 
 /**
  * HTTP endpoints consumed by the n8n workflows.
  *
  * Every handler:
- *  - authenticates the caller with the shared secret / HMAC signature;
+ *  - authenticates the caller with the HMAC signature (method, path,
+ *    timestamp, event id and body are all covered);
  *  - enforces a maximum body size;
  *  - validates the payload shape before touching the database;
  *  - responds with minimal data.
  */
 const http = httpRouter();
+
+/** Authenticate a request coming from n8n. */
+async function authenticate(
+  ctx: AuthContext,
+  request: Request,
+  body: string,
+): Promise<Response | null> {
+  const result = await authenticateN8n(
+    ctx,
+    request,
+    body,
+    env.N8N_SHARED_SECRET,
+    (args) => ctx.runMutation(internal.seenEventIds.consumeEventId, args),
+    (args) => ctx.runMutation(internal.seenEventIds.pruneSeenEventIds, args),
+  );
+  if (result.ok) return null;
+  return new Response(result.error, { status: result.status });
+}
 
 /**
  * GET /api/automation/overdue-loans
@@ -28,10 +47,8 @@ http.route({
   path: "/api/automation/overdue-loans",
   method: "GET",
   handler: httpAction(async (ctx, request) => {
-    const auth = await authenticateN8n(request, "", env.N8N_SHARED_SECRET);
-    if (!auth.ok) {
-      return new Response(auth.error, { status: auth.status });
-    }
+    const failure = await authenticate(ctx, request, "");
+    if (failure !== null) return failure;
 
     const result = await ctx.runQuery(internal.automation.listOverdue, {});
     return Response.json(result);
@@ -57,10 +74,8 @@ http.route({
       return new Response("Payload too large.", { status: 413 });
     }
 
-    const auth = await authenticateN8n(request, body, env.N8N_SHARED_SECRET);
-    if (!auth.ok) {
-      return new Response(auth.error, { status: auth.status });
-    }
+    const failure = await authenticate(ctx, request, body);
+    if (failure !== null) return failure;
 
     let parsed: unknown;
     try {
@@ -99,6 +114,10 @@ http.route({
  * mock notification instead of sending an email, which keeps the local setup
  * free of third-party credentials. Swap the body of this handler for a real
  * provider (Resend, Postmark, SES) in production.
+ *
+ * The endpoint is **idempotent per event id**: the authentication layer
+ * already rejects a repeated event id, so a retried delivery cannot produce
+ * a second notification.
  */
 http.route({
   path: "/api/automation/notify",
@@ -110,10 +129,8 @@ http.route({
       return new Response("Payload too large.", { status: 413 });
     }
 
-    const auth = await authenticateN8n(request, body, env.N8N_SHARED_SECRET);
-    if (!auth.ok) {
-      return new Response(auth.error, { status: auth.status });
-    }
+    const failure = await authenticate(ctx, request, body);
+    if (failure !== null) return failure;
 
     let parsed: unknown;
     try {

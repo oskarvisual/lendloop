@@ -125,6 +125,10 @@ export async function recordActivity(
 /**
  * Loans whose due date has passed and that have not yet been returned.
  *
+ * `dueDate` is the **end of the last valid day** (see `lib/dates.ts`), so a
+ * loan due today is not overdue until tomorrow. Using a strict `<` here is
+ * what makes the return day inclusive.
+ *
  * Used by the daily reminder workflow.
  */
 export async function listOverdueLoans(

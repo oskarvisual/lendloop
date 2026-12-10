@@ -82,10 +82,12 @@ export const listTools = query({
     return tools
       .filter((tool) => {
         const status = tool.status ?? "available";
+        // The authenticated catalogue shows every listing together with its
+        // availability, so a borrower can see that a tool exists but is
+        // currently lent. `onlyAvailable` narrows it for callers that want
+        // just the borrowable ones.
         if (args.onlyAvailable && status !== "available") return false;
-        // Owners and admins see every tool; everyone else sees available ones.
-        if (tool.ownerId === user._id || isAdmin(user)) return true;
-        return status === "available";
+        return true;
       })
       .map((tool) => ({
         id: tool._id,
@@ -103,7 +105,14 @@ export const listTools = query({
   },
 });
 
-/** Single tool detail. Only the owner and admins see private fields. */
+/**
+ * Single tool detail.
+ *
+ * A description and condition are part of what a borrower needs in order to
+ * decide, so they are visible to any authenticated user who can see the
+ * tool — the same fields the authenticated catalogue returns. Only the owner
+ * and admins see the owner id.
+ */
 export const getTool = query({
   args: { toolId: v.id("tools") },
   handler: async (ctx, args) => {
@@ -120,19 +129,16 @@ export const getTool = query({
     const admin = isAdmin(user);
     const status = tool.status ?? "available";
 
-    if (!isOwner && !admin && status !== "available") {
-      // A tool that is lent or unavailable is only visible to its owner and
-      // to admins. Returning `null` avoids leaking its existence.
-      return null;
-    }
-
+    // Consistent with the authenticated catalogue: every listing is
+    // visible, with its availability. The owner id is only for the owner and
+    // admins.
     return {
       id: tool._id,
-      ownerId: tool.ownerId,
+      ownerId: isOwner || admin ? tool.ownerId : null,
       name: tool.name,
       category: tool.category,
-      condition: isOwner || admin ? (tool.condition ?? null) : null,
-      description: isOwner || admin ? (tool.description ?? null) : null,
+      condition: tool.condition ?? null,
+      description: tool.description ?? null,
       status,
       createdAt: tool.createdAt,
       updatedAt: tool.updatedAt,
@@ -267,6 +273,30 @@ export const updateTool = mutation({
         "invalid_status",
         "Unknown status.",
       );
+
+      // `lent` and `reserved` describe the relationship between a tool and a
+      // loan. Letting a user set them by hand would let a lent tool be put
+      // back to `available` while a loan is still running, producing
+      // contradictory state. Those statuses are derived from the loans
+      // instead; a user may only mark a tool available or unavailable.
+      assertRule(
+        args.status === "available" || args.status === "unavailable",
+        "status_managed_by_loan",
+        "The availability of a lent tool follows its loan. Only 'available' and 'unavailable' can be set manually.",
+      );
+
+      const activeLoan = await ctx.db
+        .query("loans")
+        .withIndex("by_tool", (q) => q.eq("toolId", args.toolId))
+        .filter((q) => q.eq(q.field("status"), "active"))
+        .first();
+
+      assertRule(
+        activeLoan === null,
+        "tool_on_loan",
+        "This tool is on loan. Return it before changing its availability.",
+      );
+
       patch.status = args.status;
     }
 
@@ -304,6 +334,25 @@ export const deleteTool = mutation({
       activeLoans === null,
       "tool_on_loan",
       "This tool has an active loan and cannot be deleted yet.",
+    );
+
+    // Block deletion while the tool has open requests. Deleting it would
+    // leave requests pointing at a tool that no longer exists, and the
+    // lender would have no way to approve or decline them.
+    const openRequests = await ctx.db
+      .query("borrowRequests")
+      .withIndex("by_tool", (q) => q.eq("toolId", args.toolId))
+      .filter((q) =>
+        q.or(
+          q.eq(q.field("status"), "pending"),
+          q.eq(q.field("status"), "approved"),
+        ),
+      )
+      .first();
+    assertRule(
+      openRequests === null,
+      "tool_has_open_requests",
+      "This tool has open requests. Decline or cancel them before deleting the listing.",
     );
 
     await ctx.db.delete(args.toolId);

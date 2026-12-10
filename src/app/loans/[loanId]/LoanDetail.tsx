@@ -8,33 +8,9 @@ import { useAuthedQuery } from "@/hooks/useAuthedQuery";
 import { api } from "@convex/_generated/api";
 import { Badge, Button, Card, EmptyState, PageHeading, Skeleton } from "@/components/ui";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { formatDate, relativeTime } from "@/lib/dates";
 
-function formatDate(timestamp: number): string {
-  return new Date(timestamp).toLocaleDateString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  });
-}
 
-/**
- * Relative time, e.g. "2 days ago".
- */
-function relativeTime(timestamp: number, now: number = Date.now()): string {
-  const diff = now - timestamp;
-  const minutes = Math.floor(diff / 60_000);
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
-
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours} hour${hours === 1 ? "" : "s"} ago`;
-
-  const days = Math.floor(hours / 24);
-  if (days < 30) return `${days} day${days === 1 ? "" : "s"} ago`;
-
-  const months = Math.floor(days / 30);
-  return `${months} month${months === 1 ? "" : "s"} ago`;
-}
 
 /**
  * Loan detail, including the automation activity trail produced by n8n.

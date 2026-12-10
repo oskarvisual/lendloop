@@ -34,6 +34,7 @@ type Env = {
   readonly AUTOMATION_SIGNING_SECRET: string;
   readonly AUTOMATION_WEBHOOK_URL: string | undefined;
   readonly CLERK_JWT_ISSUER_DOMAIN: string;
+  readonly LOAN_TIMEZONE: string | undefined;
   readonly N8N_SHARED_SECRET: string;
 };
 

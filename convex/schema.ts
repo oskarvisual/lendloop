@@ -165,4 +165,34 @@ export default defineSchema({
     .index("by_request", ["requestId"])
     .index("by_idempotencyKey", ["idempotencyKey"])
     .index("by_type", ["type"]),
+
+  /**
+   * Event ids that have already been accepted.
+   *
+   * The timestamp inside a signature limits how long a captured request stays
+   * valid, but a request could still be replayed inside that window. Recording
+   * the event id on first use turns the second delivery into a hard
+   * rejection.
+   *
+   * Rows are pruned once their freshness window has passed.
+   */
+  seenEventIds: defineTable({
+    eventId: v.string(),
+    expiresAt: v.number(),
+    createdAt: v.number(),
+  })
+    .index("by_eventId", ["eventId"])
+    .index("by_expiresAt", ["expiresAt"]),
+
+  /**
+   * Events that have been handed to the automation layer.
+   *
+   * A claim is taken *before* the event is sent, so a retry cannot deliver
+   * the same notification twice. Rows are small and are pruned after a
+   * retention window.
+   */
+  deliveryClaims: defineTable({
+    eventId: v.string(),
+    createdAt: v.number(),
+  }).index("by_eventId", ["eventId"]),
 });

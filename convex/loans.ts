@@ -101,9 +101,12 @@ export const getLoan = query({
 /**
  * Mark a loan as returned.
  *
- * Business rule: the **borrower** marks the return (they physically hand the
- * tool back). Admins may also mark it on behalf of a party, which is useful
- * for moderation when a borrower is unresponsive.
+ * Business rule: either **party** can close the loan. The borrower marks it
+ * when they hand the tool back; the lender can also close it when the tool
+ * comes back to them but the borrower never marks it — otherwise an
+ * unresponsive borrower would keep the loan open forever.
+ *
+ * Admins may also mark it on behalf of a party, for moderation.
  */
 export const markReturned = mutation({
   args: { loanId: v.id("loans") },
@@ -114,9 +117,11 @@ export const markReturned = mutation({
       throw new RuleError("not_found", "Loan not found.");
     }
     assertRule(
-      isAdmin(user) || user._id === loan.borrowerId,
+      isAdmin(user) ||
+        user._id === loan.borrowerId ||
+        user._id === loan.lenderId,
       "forbidden",
-      "Only the borrower can mark this loan as returned.",
+      "Only the borrower or the lender can mark this loan as returned.",
     );
     assertRule(
       loan.status === "active" || loan.status === "overdue",
@@ -137,13 +142,23 @@ export const markReturned = mutation({
       updatedAt: now,
     });
 
-    // Free the tool for the next borrower.
+    // Free the tool for the next borrower. If another loan still holds it
+    // (for example a later reservation), the tool stays with that loan
+    // instead of being made available twice.
     const tool = await ctx.db.get(loan.toolId);
     if (tool !== null) {
-      await ctx.db.patch(tool._id, {
-        status: "available",
-        updatedAt: now,
-      });
+      const remaining = await ctx.db
+        .query("loans")
+        .withIndex("by_tool", (q) => q.eq("toolId", loan.toolId))
+        .filter((q) => q.eq(q.field("status"), "active"))
+        .first();
+
+      if (remaining === null) {
+        await ctx.db.patch(tool._id, {
+          status: "available",
+          updatedAt: now,
+        });
+      }
     }
 
     return { ok: true };

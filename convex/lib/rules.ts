@@ -5,6 +5,7 @@ import {
   type ToolCategory,
   type ToolCondition,
 } from "../schema";
+import { dayKeyInZone, endOfDay, parseDayStart, startOfDay } from "./dates";
 
 /* -------------------------------------------------------------------------- */
 /* Validation helpers                                                         */
@@ -45,6 +46,10 @@ export function normalizeCondition(input: string): ToolCondition | null {
  *
  * Accepts epoch milliseconds (number) or an ISO `YYYY-MM-DD` string. Returns
  * `null` for anything malformed so the mutation layer can reject it.
+ *
+ * For the string form this is the **start of the day** in UTC. Loan windows
+ * use the timezone-aware helpers in `lib/dates.ts` instead; this function
+ * remains for timestamps that are genuinely instants.
  */
 export function parseDate(input: number | string): number | null {
   if (typeof input === "number") {
@@ -73,28 +78,43 @@ export type DateRangeResult =
   | { ok: true; startDate: number; endDate: number }
   | { ok: false; reason: "invalid" | "reversed" | "too_long" | "in_past" };
 
+/**
+ * Validate a borrow window expressed in calendar days.
+ *
+ * `startDate` is the start of the first day and `endDate` is the **end of the
+ * last day**, both in `timeZone`. Storing the end of the last day is what
+ * makes the return day inclusive: a loan due on 12 May is not overdue until
+ * 13 May.
+ */
 export function validateDateRange(
   startRaw: number | string,
   endRaw: number | string,
-  opts: { maxDays?: number; now?: number } = {},
+  opts: { maxDays?: number; now?: number; timeZone?: string } = {},
 ): DateRangeResult {
-  const { maxDays = 60, now = Date.now() } = opts;
+  const { maxDays = 60, now = Date.now(), timeZone = "UTC" } = opts;
 
-  const startDate = parseDate(startRaw);
-  const endDate = parseDate(endRaw);
-  if (startDate === null || endDate === null) {
+  // Numeric inputs are instants and are used as-is.
+  const startInstant =
+    typeof startRaw === "number" ? startRaw : parseDayStart(startRaw, timeZone);
+  const endInstant =
+    typeof endRaw === "number" ? endRaw : parseDayStart(endRaw, timeZone);
+
+  if (startInstant === null || endInstant === null) {
     return { ok: false, reason: "invalid" };
   }
-  if (endDate < startDate) {
+
+  const startDate = startOfDay(startInstant, timeZone);
+  const endDate = endOfDay(endInstant, timeZone);
+
+  if (endInstant < startInstant) {
     return { ok: false, reason: "reversed" };
   }
-  if (endDate - startDate > maxDays * DAY_MS) {
+  if (endInstant - startInstant > maxDays * DAY_MS) {
     return { ok: false, reason: "too_long" };
   }
   // A request may start today but not in the past. Compare on day boundaries
   // so a request for "today" is still valid late at night.
-  const today = Math.floor(now / DAY_MS) * DAY_MS;
-  if (startDate < today) {
+  if (startDate < startOfDay(now, timeZone)) {
     return { ok: false, reason: "in_past" };
   }
   return { ok: true, startDate, endDate };
@@ -141,17 +161,31 @@ export function assertRule(
 }
 
 /* -------------------------------------------------------------------------- */
-/* Date formatting helpers (UTC day buckets)                                   */
+/* Date formatting helpers                                                      */
 /* -------------------------------------------------------------------------- */
 
 /**
  * Stable `YYYY-MM-DD` key for a timestamp, used to build deterministic
  * idempotency keys such as `loanId:reminder:2026-12-09`.
+ *
+ * Defaults to the UTC day. Use `dayKeyInZone` when the key must follow the
+ * borrower's calendar day.
  */
 export function dayKey(timestamp: number): string {
   return new Date(timestamp).toISOString().slice(0, 10);
 }
 
-export function reminderIdempotencyKey(loanId: string, timestamp: number): string {
-  return `${loanId}:reminder:${dayKey(timestamp)}`;
+/**
+ * Deterministic reminder key for a loan on a given day.
+ *
+ * The day is the borrower's local day (see `loanTimezone()`), so the daily
+ * reminder runs once per calendar day in the user's timezone rather than
+ * once per UTC day.
+ */
+export function reminderIdempotencyKey(
+  loanId: string,
+  timestamp: number,
+  timeZone: string = "UTC",
+): string {
+  return `${loanId}:reminder:${dayKeyInZone(timestamp, timeZone)}`;
 }

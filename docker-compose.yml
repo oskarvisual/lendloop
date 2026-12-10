@@ -22,9 +22,10 @@ services:
       # HMAC key used to verify the Convex -> n8n signature.
       AUTOMATION_SIGNING_SECRET: ${AUTOMATION_SIGNING_SECRET}
       # Base URL of the Convex HTTP actions.
-      # From inside the container, `127.0.0.1` is the container itself, so we
-      # use the Docker host gateway to reach Convex running on the host.
       CONVEX_SITE_URL: ${N8N_CONVEX_SITE_URL:-http://host.docker.internal:3211}
+      # Path of the Convex -> n8n webhook. The workflow verifies the signature
+      # over this path, so it must match the URL Convex signs.
+      AUTOMATION_WEBHOOK_PATH: ${AUTOMATION_WEBHOOK_PATH:-/webhook/lendloop-events}
       # --- n8n runtime ----------------------------------------------------------
       GENERIC_TIMEZONE: ${TZ:-UTC}
       N8N_DIAGNOSTICS_ENABLED: "false"

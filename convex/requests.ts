@@ -3,6 +3,7 @@ import { mutation, query } from "./_generated/server";
 import { requireUser, requireUserForRead, requireUserForList, isAdmin } from "./lib/auth";
 import { RuleError, assertRule, normalizeText, validateDateRange } from "./lib/rules";
 import { toolNameMap } from "./lib/toolNames";
+import { loanTimezone } from "./lib/timezone";
 import { emitEvent } from "./lib/events";
 
 const MESSAGE_MAX = 300;
@@ -145,27 +146,39 @@ export const createRequest = mutation({
       "This tool is not available right now.",
     );
 
-    const range = validateDateRange(args.startDate, args.endDate);
+    const range = validateDateRange(args.startDate, args.endDate, {
+      timeZone: loanTimezone(),
+    });
     if (!range.ok) {
       throw new RuleError("invalid_dates", dateErrorMessage(range.reason));
     }
 
-    // A lender cannot have two pending requests for the same tool.
-    const conflicting = await ctx.db
+    // A tool can have several requests as long as their date ranges do not
+    // overlap. Two requests for the same weekend conflict; a request for
+    // next month does not.
+    //
+    // `startDate`/`endDate` are the start of the first day and the end of the
+    // last day, so two adjacent ranges (one ending the 12th, the next
+    // starting the 13th) do not overlap.
+    const openRequests = await ctx.db
       .query("borrowRequests")
       .withIndex("by_tool", (q) => q.eq("toolId", args.toolId))
-      .filter(
-        (q) =>
-          q.or(
-            q.eq(q.field("status"), "pending"),
-            q.eq(q.field("status"), "approved"),
-          ),
+      .filter((q) =>
+        q.or(
+          q.eq(q.field("status"), "pending"),
+          q.eq(q.field("status"), "approved"),
+        ),
       )
-      .first();
+      .collect();
+
+    const conflicting = openRequests.find(
+      (existing) =>
+        existing.startDate <= range.endDate && existing.endDate >= range.startDate,
+    );
     assertRule(
-      conflicting === null,
+      conflicting === undefined,
       "request_conflict",
-      "This tool already has an open request.",
+      "This tool already has a request for those dates.",
     );
 
     const now = Date.now();
@@ -250,8 +263,12 @@ export const approveRequest = mutation({
       updatedAt: now,
     });
 
+    // The tool's status follows the loan. A loan that has not started yet
+    // leaves the tool `reserved`; once it is under way the tool is `lent`.
+    // Deriving it here keeps the listing and the loan from contradicting
+    // each other.
     await ctx.db.patch(tool._id, {
-      status: "lent",
+      status: request.startDate <= now ? "lent" : "reserved",
       updatedAt: now,
     });
 

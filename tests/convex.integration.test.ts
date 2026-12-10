@@ -1,6 +1,7 @@
 import { convexTest } from "convex-test";
 import { describe, expect, it } from "vitest";
 import { api, internal } from "../convex/_generated/api";
+import { env } from "../convex/_generated/server";
 import schema from "../convex/schema";
 
 const modules = import.meta.glob("../convex/**/*.ts");
@@ -37,6 +38,8 @@ async function provision(identity: {
 
 const TOMORROW = "2099-01-02";
 const NEXT_WEEK = "2099-01-08";
+const LATER_WEEK = "2099-01-09";
+const MUCH_LATER = "2099-01-15";
 
 describe("tool ownership", () => {
   it("lets a user publish a tool and normalises its fields", async () => {
@@ -106,6 +109,61 @@ describe("tool ownership", () => {
 
     await alice.mutation(api.tools.deleteTool, { toolId });
     expect(await alice.query(api.tools.getTool, { toolId })).toBeNull();
+  });
+
+  it("does not let the owner set a loaned tool back to available", async () => {
+    const { alice, bob } = setup();
+    const { toolId } = await alice.mutation(api.tools.createTool, {
+      name: "Drill",
+      category: "power-tools",
+    });
+    const { requestId } = await bob.mutation(api.requests.createRequest, {
+      toolId,
+      startDate: TOMORROW,
+      endDate: NEXT_WEEK,
+    });
+    const { loanId } = await alice.mutation(api.requests.approveRequest, {
+      requestId,
+    });
+
+    // `lent` and `reserved` are derived from the loan, so they cannot be set
+    // by hand at all.
+    await expect(
+      alice.mutation(api.tools.updateTool, { toolId, status: "lent" }),
+    ).rejects.toThrow(/follows its loan/i);
+
+    await expect(
+      alice.mutation(api.tools.updateTool, { toolId, status: "reserved" }),
+    ).rejects.toThrow(/follows its loan/i);
+
+    // `available` is allowed by the vocabulary, but a tool that is on loan
+    // cannot be made available until the loan is closed.
+    await expect(
+      alice.mutation(api.tools.updateTool, { toolId, status: "available" }),
+    ).rejects.toThrow(/on loan/i);
+
+    // Closing the loan frees it again.
+    await alice.mutation(api.loans.markReturned, { loanId });
+    await alice.mutation(api.tools.updateTool, { toolId, status: "unavailable" });
+    const tool = (await alice.query(api.tools.getTool, { toolId }))!;
+    expect(tool.status).toBe("unavailable");
+  });
+
+  it("does not let the owner delete a tool with open requests", async () => {
+    const { alice, bob } = setup();
+    const { toolId } = await alice.mutation(api.tools.createTool, {
+      name: "Drill",
+      category: "power-tools",
+    });
+    await bob.mutation(api.requests.createRequest, {
+      toolId,
+      startDate: TOMORROW,
+      endDate: NEXT_WEEK,
+    });
+
+    await expect(
+      alice.mutation(api.tools.deleteTool, { toolId }),
+    ).rejects.toThrow(/open requests/i);
   });
 });
 
@@ -203,9 +261,10 @@ describe("request lifecycle", () => {
     expect(loan.status).toBe("active");
     expect(loan.toolName).toBe("Drill");
 
-    // The tool is now lent and no longer publicly available.
+    // The loan starts in the future, so the tool is reserved rather than
+    // lent. The status follows the loan instead of being set by hand.
     const tool = (await alice.query(api.tools.getTool, { toolId }))!;
-    expect(tool.status).toBe("lent");
+    expect(tool.status).toBe("reserved");
 
     // The borrower marks the return.
     await bob.mutation(api.loans.markReturned, { loanId });
@@ -217,6 +276,40 @@ describe("request lifecycle", () => {
     // The tool becomes available again.
     const after = (await alice.query(api.tools.getTool, { toolId }))!;
     expect(after.status).toBe("available");
+  });
+
+  it("marks a tool as lent when the loan has already started", async () => {
+    const { alice, bob } = setup();
+
+    const { toolId } = await alice.mutation(api.tools.createTool, {
+      name: "Drill",
+      category: "power-tools",
+    });
+
+    // A window that starts today in the deployment timezone. The loan has
+    // already begun, so the tool is lent rather than reserved.
+    //
+    // The timezone is resolved the same way the backend resolves it, so the
+    // test works whether or not `LOAN_TIMEZONE` is configured.
+    const timeZone = env.LOAN_TIMEZONE ?? "UTC";
+    const dayIn = (offsetDays: number) =>
+      new Intl.DateTimeFormat("en-CA", {
+        timeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(new Date(Date.now() + offsetDays * 86400000));
+
+    const { requestId } = await bob.mutation(api.requests.createRequest, {
+      toolId,
+      startDate: dayIn(0),
+      endDate: dayIn(2),
+    });
+
+    await alice.mutation(api.requests.approveRequest, { requestId });
+
+    const tool = (await alice.query(api.tools.getTool, { toolId }))!;
+    expect(tool.status).toBe("lent");
   });
 
   it("does not let a third party approve a request", async () => {
@@ -236,7 +329,7 @@ describe("request lifecycle", () => {
     ).rejects.toThrow(/Only the owner of the tool can approve/i);
   });
 
-  it("does not let the lender mark the return — only the borrower can", async () => {
+  it("lets the lender close the loan when the borrower does not", async () => {
     const { alice, bob } = setup();
     const { toolId } = await alice.mutation(api.tools.createTool, {
       name: "Drill",
@@ -251,9 +344,34 @@ describe("request lifecycle", () => {
       requestId,
     });
 
+    // The lender can close the loan: an unresponsive borrower must not be
+    // able to keep it open forever.
+    await alice.mutation(api.loans.markReturned, { loanId });
+
+    const loan = (await alice.query(api.loans.getLoan, { loanId }))!;
+    expect(loan.status).toBe("returned");
+  });
+
+  it("does not let an unrelated user mark the return", async () => {
+    const { alice, bob, mallory } = setup();
+    await provision(mallory);
+
+    const { toolId } = await alice.mutation(api.tools.createTool, {
+      name: "Drill",
+      category: "power-tools",
+    });
+    const { requestId } = await bob.mutation(api.requests.createRequest, {
+      toolId,
+      startDate: TOMORROW,
+      endDate: NEXT_WEEK,
+    });
+    const { loanId } = await alice.mutation(api.requests.approveRequest, {
+      requestId,
+    });
+
     await expect(
-      alice.mutation(api.loans.markReturned, { loanId }),
-    ).rejects.toThrow(/Only the borrower can mark this loan as returned/i);
+      mallory.mutation(api.loans.markReturned, { loanId }),
+    ).rejects.toThrow(/Only the borrower or the lender can mark this loan/i);
   });
 
   it("does not let a third party view a loan", async () => {
@@ -354,7 +472,7 @@ describe("request lifecycle", () => {
     ).rejects.toThrow(/end date must be on or after/i);
   });
 
-  it("rejects a second open request for the same tool", async () => {
+  it("rejects a second request for the same dates", async () => {
     const { t, alice, bob } = setup();
     const { toolId } = await alice.mutation(api.tools.createTool, {
       name: "Drill",
@@ -373,7 +491,56 @@ describe("request lifecycle", () => {
         startDate: TOMORROW,
         endDate: NEXT_WEEK,
       }),
-    ).rejects.toThrow(/already has an open request/i);
+    ).rejects.toThrow(/already has a request for those dates/i);
+  });
+
+  it("allows a second request for non-overlapping dates", async () => {
+    const { t, alice, bob } = setup();
+    const { toolId } = await alice.mutation(api.tools.createTool, {
+      name: "Drill",
+      category: "power-tools",
+    });
+    await bob.mutation(api.requests.createRequest, {
+      toolId,
+      startDate: TOMORROW,
+      endDate: NEXT_WEEK,
+    });
+
+    // A different week does not clash with the first request.
+    const mallory = t.withIdentity({ subject: "clerk_other", name: "Other" });
+    await mallory.mutation(api.requests.createRequest, {
+      toolId,
+      startDate: LATER_WEEK,
+      endDate: MUCH_LATER,
+    });
+
+    const incoming = await alice.query(api.requests.listIncomingRequests, {});
+    expect(incoming).toHaveLength(2);
+  });
+
+  it("allows adjacent requests that do not overlap", async () => {
+    const { t, alice, bob } = setup();
+    const { toolId } = await alice.mutation(api.tools.createTool, {
+      name: "Drill",
+      category: "power-tools",
+    });
+    // The first request runs from the 2nd to the 8th.
+    await bob.mutation(api.requests.createRequest, {
+      toolId,
+      startDate: TOMORROW,
+      endDate: NEXT_WEEK,
+    });
+
+    // The second starts on the 9th, the day after the first one ends.
+    const mallory = t.withIdentity({ subject: "clerk_other", name: "Other" });
+    await mallory.mutation(api.requests.createRequest, {
+      toolId,
+      startDate: LATER_WEEK,
+      endDate: MUCH_LATER,
+    });
+
+    const incoming = await alice.query(api.requests.listIncomingRequests, {});
+    expect(incoming).toHaveLength(2);
   });
 });
 

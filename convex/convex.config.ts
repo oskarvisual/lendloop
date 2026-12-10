@@ -22,5 +22,15 @@ export default defineApp({
      * Guards the local development seeding helpers. Never set in production.
      */
     ALLOW_DEV_SEEDING: v.optional(v.string()),
+    /**
+     * IANA timezone used to interpret loan calendar days, e.g. `Europe/Madrid`.
+     *
+     * A request's "from" and "until" are calendar days. Storing them as UTC
+     * midnight would make a loan due today look overdue from midnight, so
+     * the last day is stored as the end of that day in this timezone.
+     *
+     * The UI must render dates in the same timezone.
+     */
+    LOAN_TIMEZONE: v.optional(v.string()),
   },
 });

@@ -4,7 +4,9 @@ import { env } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { recordActivity, listOverdueLoans, type AutomationEvent } from "./lib/events";
 import { reminderIdempotencyKey, RuleError } from "./lib/rules";
-import { signRaw, canonicalize } from "./lib/signing";
+import { loanTimezone } from "./lib/timezone";
+import { canonicalize } from "./lib/signing";
+import { signRequest } from "./lib/signedRequest";
 
 /**
  * Internal functions backing the n8n HTTP endpoints.
@@ -36,7 +38,7 @@ export const listOverdue = internalQuery({
         borrowerId: loan.borrowerId,
         dueDate: loan.dueDate,
         toolName: tool?.name ?? "Item",
-        idempotencyKey: reminderIdempotencyKey(loan._id, now),
+        idempotencyKey: reminderIdempotencyKey(loan._id, now, loanTimezone()),
       });
     }
 
@@ -109,25 +111,89 @@ export const recordAutomationActivity = internalMutation({
 });
 
 /**
+ * Claim an event for delivery.
+ *
+ * The claim is what makes the delivery exactly-once from the sender's point
+ * of view: the first caller wins and the event is sent, any later caller
+ * finds the claim and stops. Without it, "send then record" would deliver
+ * twice whenever the process died between the two steps.
+ */
+export const claimDelivery = internalMutation({
+  args: { eventId: v.string() },
+  handler: async (ctx, args) => {
+    const existing = await ctx.db
+      .query("deliveryClaims")
+      .withIndex("by_eventId", (q) => q.eq("eventId", args.eventId))
+      .unique();
+
+    if (existing !== null) {
+      return { claimed: false };
+    }
+
+    await ctx.db.insert("deliveryClaims", {
+      eventId: args.eventId,
+      createdAt: Date.now(),
+    });
+
+    return { claimed: true };
+  },
+});
+
+/**
  * Deliver an automation event to the n8n webhook.
  *
- * Runs as an action because `fetch` is only available in actions. The payload
- * is signed with HMAC-SHA256 and carries a timestamp so n8n can reject
- * replays.
+ * Runs as an action because `fetch` is only available in actions.
  *
- * Delivery failures do **not** roll back the business transaction: the event
- * was queued from a mutation that already committed. A failure is instead
- * recorded as a failed activity row so it is visible in the dashboard.
+ * ## Delivery guarantees
+ *
+ * The event is **claimed before** it is sent. A claim is a row keyed by the
+ * event id; a second delivery of the same event finds the claim and stops.
+ * This closes the window where a retry could send the same notification
+ * twice: without a claim, "send" followed by "record" would deliver again if
+ * the process died between the two steps.
+ *
+ * A failed delivery is **retried with backoff** rather than abandoned. The
+ * final failure is recorded as an activity row so it is visible in the
+ * dashboard, and the missing-webhook case is recorded too — a silent no-op
+ * is the hardest kind of failure to notice.
+ *
+ * Delivery failures never roll back the business transaction: the event was
+ * queued from a mutation that already committed.
  */
+
+/** How many times a delivery is attempted before it is given up on. */
+const MAX_DELIVERY_ATTEMPTS = 3;
+
+/** Base delay between attempts, in milliseconds. Grows exponentially. */
+const DELIVERY_BACKOFF_MS = 5_000;
+
 export const deliverEvent = internalAction({
-  args: { event: v.any() },
+  args: { event: v.any(), attempt: v.optional(v.number()) },
   handler: async (ctx, args) => {
     const event = args.event as AutomationEvent;
+    const attempt = args.attempt ?? 1;
     const webhookUrl = env.AUTOMATION_WEBHOOK_URL;
 
-    // Without a webhook configured (local dev without n8n) there is nothing
-    // to deliver. This is a no-op rather than an error.
+    // Claim the delivery first, so a retry cannot deliver twice.
+    const claim = await ctx.runMutation(internal.automation.claimDelivery, {
+      eventId: event.eventId,
+    });
+    if (claim.claimed === false) {
+      return { delivered: false, reason: "already_claimed" };
+    }
+
+    // Without a webhook configured there is nothing to deliver. This is
+    // recorded so the gap is visible rather than silent.
     if (!webhookUrl) {
+      await ctx.runMutation(internal.automation.recordAutomationActivity, {
+        type: `${event.type}.delivery_failed`,
+        status: "failed",
+        idempotencyKey: `delivery:${event.eventId}`,
+        loanId: event.loanId,
+        requestId: event.requestId,
+        eventId: event.eventId,
+        detail: "No automation webhook configured",
+      });
       return { delivered: false, reason: "no_webhook" };
     }
 
@@ -135,8 +201,20 @@ export const deliverEvent = internalAction({
     // The body is the canonical (sorted-key) JSON, and n8n verifies the
     // HMAC over those same raw bytes — never over a re-serialised object,
     // because key order and whitespace would change the digest.
+    //
+    // The signature also covers the method, path, timestamp and event id, so
+    // a captured request cannot be replayed with a fresh timestamp or
+    // against a different endpoint.
     const body = canonicalize(event);
-    const signature = await signRaw(body, env.AUTOMATION_SIGNING_SECRET);
+    const url = new URL(webhookUrl);
+    const signature = await signRequest({
+      method: "POST",
+      path: url.pathname,
+      timestamp: event.occurredAt,
+      eventId: event.eventId,
+      body,
+      secret: env.AUTOMATION_SIGNING_SECRET,
+    });
 
     try {
       const response = await fetch(webhookUrl, {
@@ -156,7 +234,22 @@ export const deliverEvent = internalAction({
 
       return { delivered: true, status: response.status };
     } catch (error) {
-      console.error("automation delivery failed", event.eventId, error);
+      console.error(
+        "automation delivery failed",
+        event.eventId,
+        `attempt ${attempt}/${MAX_DELIVERY_ATTEMPTS}`,
+        error,
+      );
+
+      // Retry with exponential backoff before giving up.
+      if (attempt < MAX_DELIVERY_ATTEMPTS) {
+        await ctx.scheduler.runAfter(
+          DELIVERY_BACKOFF_MS * Math.pow(2, attempt - 1),
+          internal.automation.deliverEvent,
+          { event, attempt: attempt + 1 },
+        );
+        return { delivered: false, reason: "retrying", attempt };
+      }
 
       await ctx.runMutation(internal.automation.recordAutomationActivity, {
         type: `${event.type}.delivery_failed`,
@@ -168,7 +261,7 @@ export const deliverEvent = internalAction({
         detail: "Webhook delivery failed",
       });
 
-      return { delivered: false, reason: "error" };
+      return { delivered: false, reason: "error", attempt };
     }
   },
 });

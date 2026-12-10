@@ -6,6 +6,7 @@ import { api } from "@convex/_generated/api";
 import { useAuthedQuery } from "@/hooks/useAuthedQuery";
 import { Badge, Button, Card, EmptyState, PageHeading, Skeleton } from "@/components/ui";
 import { ConfirmDialog, StatusMessage } from "@/components/ConfirmDialog";
+import { formatDate } from "@/lib/dates";
 
 /**
  * Admin panel.
@@ -203,12 +204,10 @@ export default function AdminPage() {
                   <tr key={loan.id} className="border-b border-border last:border-0">
                     <td className="px-4 py-3 font-medium">{loan.toolName}</td>
                     <td className="px-4 py-3 text-muted">
-                      {new Date(loan.dueDate).toLocaleDateString()}
+                      {formatDate(loan.dueDate)}
                     </td>
                     <td className="px-4 py-3 text-muted">
-                      {loan.returnedAt
-                        ? new Date(loan.returnedAt).toLocaleDateString()
-                        : "—"}
+                      {loan.returnedAt ? formatDate(loan.returnedAt) : "—"}
                     </td>
                     <td className="px-4 py-3">
                       <Badge tone={loan.status as never}>{loan.status}</Badge>

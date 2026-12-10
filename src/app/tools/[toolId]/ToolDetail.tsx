@@ -8,27 +8,22 @@ import { useAuthedQuery } from "@/hooks/useAuthedQuery";
 import { api } from "@convex/_generated/api";
 import { Badge, Button, Card, EmptyState, PageHeading, Skeleton } from "@/components/ui";
 import { StatusMessage } from "@/components/ConfirmDialog";
+import { formatDate } from "@/lib/dates";
 import { CATEGORY_LABELS, type ToolCategory } from "@convex/schema";
+import { dateInputValue } from "@/lib/dates";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Today's date as `YYYY-MM-DD`, used as the minimum for date inputs. */
 function todayInput(): string {
-  return new Date().toISOString().slice(0, 10);
+  return dateInputValue(Date.now());
 }
 
 /** `today` plus `days`, as `YYYY-MM-DD`. */
 function plusDaysInput(days: number): string {
-  return new Date(Date.now() + days * DAY_MS).toISOString().slice(0, 10);
+  return dateInputValue(Date.now() + days * DAY_MS);
 }
 
-function formatDate(timestamp: number): string {
-  return new Date(timestamp).toLocaleDateString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  });
-}
 
 /**
  * Tool detail page with the borrow-request form.

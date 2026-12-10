@@ -7,6 +7,7 @@ import { useAuthedQuery } from "@/hooks/useAuthedQuery";
 import { api } from "@convex/_generated/api";
 import { Badge, Button, Card, EmptyState, PageHeading, Skeleton } from "@/components/ui";
 import { ConfirmDialog, StatusMessage } from "@/components/ConfirmDialog";
+import { formatDate } from "@/lib/dates";
 import { CATEGORY_LABELS, type ToolCategory } from "@convex/schema";
 
 /**
@@ -69,13 +70,6 @@ function categoryLabel(category: string): string {
   return CATEGORY_LABELS[category as ToolCategory] ?? category;
 }
 
-function formatDate(timestamp: number): string {
-  return new Date(timestamp).toLocaleDateString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  });
-}
 
 /* -------------------------------------------------------------------------- */
 /* Catalog                                                                     */
@@ -173,16 +167,50 @@ function CatalogView() {
 
 function MyListingsView() {
   const tools = useAuthedQuery(api.tools.listMyTools, {});
+  const deleteTool = useMutation(api.tools.deleteTool);
+  const [pendingDelete, setPendingDelete] = useState<{
+    id: string;
+    name: string;
+  } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{
+    kind: "success" | "error";
+    text: string;
+  } | null>(null);
+
+  async function confirmDelete() {
+    if (pendingDelete === null) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await deleteTool({ toolId: pendingDelete.id as never });
+      setFeedback({
+        kind: "success",
+        text: `“${pendingDelete.name}” was deleted.`,
+      });
+      setPendingDelete(null);
+    } catch (caught) {
+      setFeedback({
+        kind: "error",
+        text: caught instanceof Error ? caught.message : "Something went wrong.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
 
   return (
     <section>
-      <div className="mb-4">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <Link
           href="/dashboard/listings/new"
           className="inline-block rounded-lg bg-brand px-4 py-2 text-sm font-medium text-white hover:bg-brand-dark"
         >
           List a tool
         </Link>
+        {feedback ? (
+          <StatusMessage kind={feedback.kind}>{feedback.text}</StatusMessage>
+        ) : null}
       </div>
 
       {tools === undefined ? (
@@ -212,11 +240,42 @@ function MyListingsView() {
                 <p className="mt-3 text-xs text-muted">
                   Listed {formatDate(tool.createdAt)}
                 </p>
+                <div className="mt-4 flex flex-wrap gap-2 border-t border-border pt-3">
+                  <Link
+                    href={`/dashboard/listings/${tool.id}/edit`}
+                    className="rounded-lg border border-border px-3 py-1.5 text-sm font-medium hover:bg-background"
+                  >
+                    Edit
+                  </Link>
+                  <button
+                    onClick={() =>
+                      setPendingDelete({ id: tool.id, name: tool.name })
+                    }
+                    className="rounded-lg border border-red-200 px-3 py-1.5 text-sm font-medium text-red-700 hover:bg-red-50"
+                  >
+                    Delete
+                  </button>
+                </div>
               </Card>
             </li>
           ))}
         </ul>
       )}
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title="Delete this listing?"
+        description={
+          pendingDelete
+            ? `“${pendingDelete.name}” will be removed. Loans and open requests are kept, so a listing with an open request cannot be deleted until it is closed.`
+            : undefined
+        }
+        confirmLabel="Delete"
+        destructive
+        busy={busy}
+        onConfirm={confirmDelete}
+        onCancel={() => setPendingDelete(null)}
+      />
     </section>
   );
 }
