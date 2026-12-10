@@ -10,7 +10,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const WORKFLOW_DIR = path.join(import.meta.dirname, "..", "n8n", "workflows");
+const WORKFLOW_DIR = path.join(import.meta.dirname, "..", "packages", "n8n", "workflows");
 
 /**
  * Turns `={{ JSON.stringify({ ... }) }}` into `={{ { ... } }}`.

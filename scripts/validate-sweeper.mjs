@@ -14,6 +14,11 @@
 //   CONVEX_SELF_HOSTED_URL=... CONVEX_SELF_HOSTED_ADMIN_KEY=... \
 //     node scripts/validate-sweeper.mjs
 import { execFileSync } from "node:child_process";
+import path from "node:path";
+
+// The Convex CLI resolves the deployment from the package it runs in,
+// so it is always invoked from the app package.
+const APP_DIR = path.join(import.meta.dirname, "..", "packages", "app");
 
 const CONVEX_URL = process.env.CONVEX_SELF_HOSTED_URL ?? "http://127.0.0.1:3210";
 const CONVEX_ADMIN_KEY = process.env.CONVEX_SELF_HOSTED_ADMIN_KEY ?? "";
@@ -44,7 +49,8 @@ function convexCall(functionName, args) {
       "--admin-key",
       CONVEX_ADMIN_KEY,
     ],
-    { encoding: "utf8" },
+    // The Convex CLI resolves the deployment from the package it runs in.
+    { encoding: "utf8", cwd: APP_DIR },
   );
   try {
     return JSON.parse(output);
@@ -66,7 +72,8 @@ function convexQuery(js) {
       "--admin-key",
       CONVEX_ADMIN_KEY,
     ],
-    { encoding: "utf8" },
+    // The Convex CLI resolves the deployment from the package it runs in.
+    { encoding: "utf8", cwd: APP_DIR },
   );
   try {
     return JSON.parse(output);

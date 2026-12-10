@@ -14,9 +14,22 @@ CONTAINER="${N8N_CONTAINER:-lendloop-n8n}"
 COMPOSE_FILE="${COMPOSE_FILE:-packages/n8n/docker-compose.yml}"
 ENV_FILE="${ENV_FILE:-.env.local}"
 
+# The compose file lives in the n8n package; the environment file lives at
+# the repository root, next to the app's.
+COMPOSE=(docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE")
+
 echo "==> recreating the n8n container (wipes the volume)"
-docker compose --env-file "$ENV_FILE" down -v
-docker compose --env-file "$ENV_FILE" up -d
+"${COMPOSE[@]}" down -v
+
+# The container may have been created by a compose project with a different
+# name — the repository moved into a monorepo, which changed the project
+# name — so `down` does not find it. Removing it by name is safe: the
+# script recreates it immediately.
+if docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER"; then
+  docker rm -f "$CONTAINER" >/dev/null
+fi
+
+"${COMPOSE[@]}" up -d
 
 echo "==> waiting for n8n"
 # The HTTP server has to be up before the REST API can be used, and the
