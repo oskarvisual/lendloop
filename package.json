@@ -16,10 +16,12 @@
     "convex:dev": "npm run convex:dev --workspace @lendloop/app",
     "n8n:up": "npm run n8n:up --workspace @lendloop/n8n",
     "n8n:down": "npm run n8n:down --workspace @lendloop/n8n",
+    "n8n:setup": "npm run n8n:setup --workspace @lendloop/n8n",
     "n8n:reset": "npm run n8n:reset --workspace @lendloop/n8n",
     "n8n:logs": "npm run n8n:logs --workspace @lendloop/n8n",
     "workflows:build": "npm run workflows:build --workspace @lendloop/n8n",
-    "setup": "npm run setup --workspace @lendloop/n8n"
+    "setup": "bash scripts/setup-local.sh",
+    "grant-admin": "node scripts/grant-admin.mjs"
   },
   "engines": {
     "node": ">=20.9.0"

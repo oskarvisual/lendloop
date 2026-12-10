@@ -7,6 +7,7 @@
     "n8n:up": "docker compose --env-file ../../.env.local up -d",
     "n8n:down": "docker compose --env-file ../../.env.local down",
     "n8n:logs": "docker logs -f lendloop-n8n",
+    "n8n:setup": "bash ../../scripts/setup-n8n.sh",
     "n8n:reset": "bash ../../scripts/reset-n8n.sh",
     "workflows:build": "bash ../../scripts/build-n8n-workflows.sh",
     "workflows:activate": "node ../../scripts/n8n-activate-workflows.mjs",

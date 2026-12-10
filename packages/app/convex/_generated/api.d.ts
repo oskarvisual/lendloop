@@ -9,6 +9,7 @@
  */
 
 import type * as automation from "../automation.js";
+import type * as cleanup from "../cleanup.js";
 import type * as crons from "../crons.js";
 import type * as delivery from "../delivery.js";
 import type * as deliveryAdmin from "../deliveryAdmin.js";
@@ -44,6 +45,7 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   automation: typeof automation;
+  cleanup: typeof cleanup;
   crons: typeof crons;
   delivery: typeof delivery;
   deliveryAdmin: typeof deliveryAdmin;

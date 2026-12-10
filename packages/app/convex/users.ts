@@ -110,3 +110,49 @@ export const grantRole = internalMutation({
     return { ok: true };
   },
 });
+
+/**
+ * Bootstrap the first administrator, by their Clerk user id.
+ *
+ * A user row is only created the first time somebody performs a mutation, so
+ * a brand-new account may not have one yet. This creates the row if it is
+ * missing and grants the role, so the very first admin can be bootstrapped
+ * before they have done anything else in the app.
+ *
+ * Like `grantRole`, it is internal: there is no public path to it, so it
+ * cannot be used to promote yourself from the UI.
+ */
+export const bootstrapAdmin = internalMutation({
+  args: {
+    clerkId: v.string(),
+    name: v.optional(v.string()),
+    email: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const existing = await ctx.db
+      .query("users")
+      .withIndex("by_clerkId", (q) => q.eq("clerkId", args.clerkId))
+      .unique();
+
+    const now = Date.now();
+
+    if (existing !== null) {
+      await ctx.db.patch(existing._id, {
+        role: "admin",
+        updatedAt: now,
+      });
+      return { ok: true, userId: existing._id, created: false };
+    }
+
+    const userId = await ctx.db.insert("users", {
+      clerkId: args.clerkId,
+      name: args.name,
+      email: args.email,
+      role: "admin",
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    return { ok: true, userId, created: true };
+  },
+});

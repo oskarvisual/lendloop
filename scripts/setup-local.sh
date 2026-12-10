@@ -230,8 +230,13 @@ echo "    the admin key is at $ADMIN_KEY_FILE"
 
 say "starting n8n and importing the workflows"
 
-npm run workflows:build --workspace @lendloop/n8n >/dev/null
-npm run n8n:reset --workspace @lendloop/n8n
+# The **non-destructive** setup: it leaves the n8n volume, its credentials
+# and its execution history alone, so it can be run again — which matters,
+# because the README tells people to run it a second time once they have
+# added their Clerk keys.
+#
+# `npm run n8n:reset` is the destructive one, and is a separate command.
+npm run n8n:setup --workspace @lendloop/n8n
 
 # --- 6. data ------------------------------------------------------------------
 

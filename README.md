@@ -25,6 +25,7 @@ handles the notifications and the overdue reminders in the background.
 - [Prerequisites](#prerequisites)
 - [Install from zero](#install-from-zero)
 - [Creating the first user](#creating-the-first-user)
+- [Creating the first administrator](#creating-the-first-administrator)
 - [The local accounts](#the-local-accounts)
 - [Environment variables](#environment-variables)
 - [Running the stack](#running-the-stack)
@@ -79,10 +80,12 @@ lendloop/
 │   └── n8n/                     @lendloop/n8n — the automation
 │       ├── base/                the workflow **source**
 │       ├── workflows/           the workflow **generated output**
+│       ├── .env.example         the environment template
 │       └── docker-compose.yml   the local n8n stack
 ├── scripts/                     build, reset and validation helpers
 ├── package.json                 the workspace root
-└── .env.local                   your environment (gitignored)
+└── .env.local                   your environment (gitignored, copied from
+                                 packages/n8n/.env.example)
 ```
 
 The two packages are independent: the app knows nothing about n8n's
@@ -120,18 +123,20 @@ cd lendloop
 npm install
 ```
 
-### 2. Set up everything
+### 2. Set up the stack
 
 ```bash
 npm run setup
 ```
 
-The setup script does the rest, and it is safe to run more than once:
+The setup script does the rest, and it is **safe to run more than once** — it
+never destroys your data:
 
 1. checks Node, npm and Docker;
-2. creates `.env.local` from the template with working local defaults;
+2. creates `.env.local` from `packages/n8n/.env.example`, with working local
+   defaults;
 3. starts a **self-hosted Convex backend** in Docker;
-4. deploys the Convex functions and sets the deployment's environment;
+4. sets the deployment's environment and deploys the Convex functions;
 5. starts **n8n**, imports the workflows and **activates** them;
 6. seeds sample data (once your Clerk keys are real).
 
@@ -139,9 +144,18 @@ It prints the URLs when it is done.
 
 > **The Clerk keys are placeholders.** The setup script creates
 > `.env.local` with `pk_test_replace_me` / `sk_test_replace_me`. Put your own
-> keys there — see [Creating the first user](#creating-the-first-user).
+> keys there — see [step 3](#3-configure-clerk).
 
-### 3. Get your Clerk keys
+> **Running it again is safe.** It does *not* wipe the n8n volume, so your
+> n8n credentials and execution history survive. The destructive version is
+> a separate command, `npm run n8n:reset` — see
+> [Resetting n8n](#resetting-n8n-the-destructive-way).
+
+### 3. Configure Clerk
+
+Two things are needed, and **both** of them.
+
+#### 3a. The keys
 
 ```bash
 npx clerk@latest init
@@ -151,13 +165,50 @@ That writes `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` and `CLERK_SECRET_KEY` into
 `.env.local`. If you already have a Clerk application, copy the two keys
 from the dashboard instead.
 
-Then point Convex at your Clerk instance — the **Frontend API URL**, which is
-the JWT issuer:
+#### 3b. Activate the Convex integration
+
+This is the step that is easy to miss. Convex rejects a session token whose
+audience does not match, and the audience is only added when the **Convex
+integration is activated in Clerk**:
+
+1. open <https://dashboard.clerk.com/apps/setup/convex> and click
+   **Activate**;
+2. copy the **Frontend API URL** — in development it looks like
+   `https://verb-noun-00.clerk.accounts.dev`.
+
+Without this, the sign-in works but every private query fails with
+*"Invalid token"*, because the plain session token carries no `aud` claim at
+all.
+
+#### 3c. Point Convex at your Clerk instance
+
+The Frontend API URL is the JWT **issuer**, so the Convex deployment has to
+be told about it. The setup script derives it from your publishable key, so
+if you have run `npm run setup` after adding your keys it is already set.
+To set it by hand:
 
 ```bash
 cd packages/app
-npx convex env set CLERK_JWT_ISSUER_DOMAIN "https://your-app.clerk.accounts.dev"
+
+# The self-hosted backend needs the URL and the admin key. The setup script
+# writes the admin key to /tmp/lendloop-convex-admin-key.txt.
+export CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210
+export CONVEX_SELF_HOSTED_ADMIN_KEY="$(cat /tmp/lendloop-convex-admin-key.txt)"
+
+npx convex env set CLERK_JWT_ISSUER_DOMAIN "https://verb-noun-00.clerk.accounts.dev"
+
 cd ../..
+```
+
+> `npx convex env set` needs both variables. Without them the CLI talks to
+> Convex Cloud and fails with *"add `convex` to your package.json
+> dependencies"* or a deployment error — a confusing message for what is
+> really a missing environment variable.
+
+Then run the setup again so it picks up the new keys:
+
+```bash
+npm run setup
 ```
 
 ### 4. Run it
@@ -191,32 +242,117 @@ and the app uses Clerk's pre-built sign-in and sign-up pages.
    instance the email does not have to be real.
 3. You are signed in. Publish a tool, and request someone else's.
 
-The first account is an ordinary user. To become an **administrator**, open
-the **Admin** panel in the app and promote yourself — the panel is visible to
-admins, and the promotion is done through the internal
-`users.grantRole` mutation. There is deliberately **no** public
-self-promotion path.
+A user row in Convex is created the first time you do something — a query
+cannot write, so the row appears with your first action.
+
+## Creating the first administrator
+
+There is deliberately **no** public self-promotion path: the Admin panel is
+only visible to administrators, so a new user cannot promote themselves from
+the UI. Somebody has to do it from the outside, once.
+
+```bash
+npm run grant-admin -- <your-clerk-user-id-or-email>
+```
+
+For example:
+
+```bash
+npm run grant-admin -- alice@example.com
+```
+
+### Finding your Clerk user id
+
+Convex links a user to their Clerk identity by the Clerk **user id** — the
+`sub` claim of the session token, which looks like `user_2abcDEF...`. It is
+**not** the email address.
+
+Any of these will do:
+
+- in the browser console, with the app open and signed in:
+
+  ```js
+  await window.Clerk.user.getId()
+  ```
+
+- the Convex dashboard, at <http://127.0.0.1:3211/dashboard>, lists the
+  users with their ids;
+- the script lists the users it knows about when it cannot find a match:
+
+  ```bash
+  npm run grant-admin -- someone@example.com
+  # error: no user matches "someone@example.com".
+  # The users in this deployment:
+  #   user_2abcDEF...  alice@example.com  user
+  ```
+
+The script creates the Convex user row if it does not exist yet, so it works
+even before you have done anything in the app. It is idempotent: running it
+again on an administrator says so and does nothing.
+
+Under the hood it calls the internal `users.bootstrapAdmin` mutation, which
+needs the Convex deployment to be reachable:
+
+```bash
+export CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210
+export CONVEX_SELF_HOSTED_ADMIN_KEY="$(cat /tmp/lendloop-convex-admin-key.txt)"
+```
+
+The script reads both from the environment when they are set, and the admin
+key from `/tmp/lendloop-convex-admin-key.txt` otherwise — which is where the
+setup script writes it.
+
+> **Why it is a script and not a button.** A public "make me an admin"
+> endpoint would be a self-promotion hole: anybody could make themselves an
+> administrator. The internal mutation is not reachable from the client, so
+> only somebody with the deployment's admin key can call it.
+
+### The other administrators
+
+Once you are one, the **Admin** panel is visible in the app's header, and
+it can promote the rest.
 
 ### The local accounts
 
-The seed helpers create these Clerk identities, so you can sign in as
-different people and see both sides of a request:
+The seed creates these **simulated** users, so the workflows have something
+to act on:
 
-| Clerk id              | Name         | Role  | Use it for                          |
-| --------------------- | ------------ | ----- | ----------------------------------- |
-| `dev_lender`          | Dev Lender   | user  | owns tools, approves and declines   |
-| `dev_borrower`        | Dev Borrower | user  | requests to borrow                  |
-| `dev_borrower_approve`| Dev Borrower | user  | a second borrower, for conflicts    |
+| Clerk id               | Name         | Role  | Use it for                        |
+| ---------------------- | ------------ | ----- | --------------------------------- |
+| `dev_lender`           | Dev Lender   | user  | owns tools, approves and declines |
+| `dev_borrower`         | Dev Borrower | user  | requests to borrow                |
+| `dev_borrower_approve` | Dev Borrower | user  | a second borrower, for conflicts  |
 
-They are development identities with no password: the Convex seed functions
-insert them directly. To use one, sign up through Clerk with the matching
-`@example.test` address, or drive the mutations from the Convex dashboard.
+**They are simulated data, not accounts you can sign in to.** A Convex user
+is linked to its Clerk identity by the Clerk *user id*, so there is no way
+to "become" `dev_lender` from the browser — signing up with the same email
+gives you a different identity, and the seeded rows stay where they are.
+
+They are useful for the automation: the overdue-reminder workflow needs an
+overdue loan, and the request-notification workflow needs a request to
+approve. For the *interface*, sign up through Clerk with real accounts —
+that is what the workflow tests use, and it is the only way to see both sides
+of a request as two different people.
 
 The **n8n** instance has its own account, created by the setup script:
 
 ```
 dev@lendloop.local / Lendloop123
 ```
+
+### Resetting n8n (the destructive way)
+
+`npm run setup` is safe to re-run. If the workflows end up in a bad state,
+the destructive reset is a separate command:
+
+```bash
+npm run n8n:reset
+```
+
+> **This destroys the n8n volume** — its credentials, its owner account and
+> its execution history. The setup script recreates the owner account and
+> re-imports the workflows, but anything you had set up in the n8n UI is
+> gone.
 
 ---
 
@@ -271,14 +407,21 @@ considers due on the 12th.
 ## Running the stack
 
 ```bash
-npm run dev            # the web app
-npm run n8n:up        # start n8n
-npm run n8n:down      # stop it
-npm run n8n:logs      # follow the logs
-npm run n8n:reset     # wipe n8n and re-import the workflows
+npm run dev               # the web app
+npm run setup             # set up (or re-set up) the whole stack — safe to repeat
+npm run grant-admin -- <id>   # make somebody an administrator
+npm run n8n:up            # start n8n
+npm run n8n:down          # stop it
+npm run n8n:logs          # follow the logs
+npm run n8n:setup         # re-import and re-activate the workflows — safe to repeat
+npm run n8n:reset         # wipe n8n — DESTRUCTIVE, see below
 npm run workflows:build   # regenerate the workflows from packages/n8n/base
-npm run convex:dev   # push the Convex functions
+npm run convex:dev        # push the Convex functions
 ```
+
+`npm run n8n:reset` is the only destructive command: it removes the n8n
+volume, so the credentials, the owner account and the execution history are
+gone. `npm run n8n:setup` and `npm run setup` leave all of it alone.
 
 ### The n8n workflows are generated
 

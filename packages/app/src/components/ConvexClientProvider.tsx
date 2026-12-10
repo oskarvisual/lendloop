@@ -65,7 +65,8 @@ export default function ConvexClientProvider({
           <strong className="font-medium text-foreground">
             NEXT_PUBLIC_CONVEX_URL is not set.
           </strong>{" "}
-          Copy <code>.env.example</code> to <code>.env.local</code> and run{" "}
+          Copy <code>packages/n8n/.env.example</code> to{" "}
+          <code>.env.local</code> in the repository root and run{" "}
           <code>npm run setup</code>.
         </div>
       </ConvexProvider>
