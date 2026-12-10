@@ -90,6 +90,8 @@ const scopes = [
   "workflow:delete",
   "workflow:publish",
   "workflow:execute",
+  "execution:list",
+  "execution:read",
 ];
 
 // Replace any previous key with the same label so the script is idempotent.

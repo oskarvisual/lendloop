@@ -28,7 +28,7 @@ build.parameters.jsCode = `// Build the minimal notification payload.
 //
 // The request and loan ids are carried through so the activity written back
 // to Convex can be linked to the entities it belongs to.
-const { body, idempotencyKey } = $input.first().json;
+const { body, idempotencyKey } = $json;
 
 const MESSAGES = {
   'request.created': (b) =>

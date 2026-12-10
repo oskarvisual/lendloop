@@ -59,29 +59,15 @@
         0
       ],
       "parameters": {
-        "jsCode": "// Build the minimal notification payload.\n//\n// Only the recipient id and a short human-readable line are sent. The\n// recipient's email address is resolved later, server-side, so it never\n// travels through the automation layer.\n//\n// The request and loan ids are carried through so the activity written back\n// to Convex can be linked to the entities it belongs to.\nconst { body, idempotencyKey } = $input.first().json;\n\nconst MESSAGES = {\n  'request.created': (b) =>\n    `New request for \"${b.toolName ?? 'your tool'}\".`,\n  'request.approved': (b) =>\n    `Your request for \"${b.toolName ?? 'the tool'}\" was approved.`,\n  'request.declined': (b) =>\n    `Your request for \"${b.toolName ?? 'the tool'}\" was declined.`,\n  'request.cancelled': (b) =>\n    `The request for \"${b.toolName ?? 'the tool'}\" was cancelled.`,\n};\n\nconst message = MESSAGES[body.type](body);\n\nreturn [\n  {\n    json: {\n      type: body.type,\n      recipientId: body.recipientId,\n      eventId: body.eventId,\n      message,\n      idempotencyKey,\n      requestId: body.requestId,\n      loanId: body.loanId,\n    },\n  },\n];"
+        "jsCode": "// Build the minimal notification payload.\n//\n// Only the recipient id and a short human-readable line are sent. The\n// recipient's email address is resolved later, server-side, so it never\n// travels through the automation layer.\n//\n// The request and loan ids are carried through so the activity written back\n// to Convex can be linked to the entities it belongs to.\nconst { body, idempotencyKey } = $json;\n\nconst MESSAGES = {\n  'request.created': (b) =>\n    `New request for \"${b.toolName ?? 'your tool'}\".`,\n  'request.approved': (b) =>\n    `Your request for \"${b.toolName ?? 'the tool'}\" was approved.`,\n  'request.declined': (b) =>\n    `Your request for \"${b.toolName ?? 'the tool'}\" was declined.`,\n  'request.cancelled': (b) =>\n    `The request for \"${b.toolName ?? 'the tool'}\" was cancelled.`,\n};\n\nconst message = MESSAGES[body.type](body);\n\nreturn [\n  {\n    json: {\n      type: body.type,\n      recipientId: body.recipientId,\n      eventId: body.eventId,\n      message,\n      idempotencyKey,\n      requestId: body.requestId,\n      loanId: body.loanId,\n    },\n  },\n];"
       },
       "notes": "Produces the minimal notification payload."
     },
     {
-      "id": "ll-sign-request-notifications-json-Notify-user",
-      "name": "Sign Notify user",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
-      "position": [
-        140,
-        0
-      ],
-      "parameters": {
-        "jsCode": "// Sign the outgoing request.\n//\n// The signature covers the method, path, timestamp, event id and the body:\n//\n//     <METHOD>\\n<PATH>\\n<TIMESTAMP>\\n<EVENT-ID>\\n<BODY>\n//\n// The body is signed here and sent unchanged, so the digest matches what\n// Convex recomputes.\n//\n// The event fields are read from the node that built the payload rather than\n// from the current item: the HTTP Request node replaces the item with its\n// response, so the current item cannot be relied on for them.\n//\n// The secret comes from the n8n environment. It is NEVER stored in this\n// workflow file.\nconst crypto = require('crypto');\n\nconst SECRET = $env.N8N_SHARED_SECRET;\n\nif (!SECRET) {\n  throw new Error('N8N_SHARED_SECRET is not configured in n8n.');\n}\n\nconst incoming = $('Build notification').first().json;\nconst url = $env.CONVEX_SITE_URL + '/api/automation/notify';\n\nconst timestamp = Date.now();\nconst eventId = incoming.eventId;\n\n// Canonical JSON: object keys sorted, so both sides agree on the meaning of\n// the body rather than on its literal bytes. The HTTP Request node re-encodes\n// the body it is given, so the bytes it puts on the wire are not necessarily\n// the bytes signed here.\nfunction canonicalize(value) {\n  if (value === null || typeof value !== 'object') return JSON.stringify(value ?? null);\n  if (Array.isArray(value)) return '[' + value.map(canonicalize).join(',') + ']';\n  const keys = Object.keys(value).sort();\n  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalize(value[k])).join(',') + '}';\n}\n\n// The exact bytes that will be sent.\n//\n// A GET request has no body, so the signed body is the empty string. Signing\n// '{}' instead would not match what the server receives.\nconst body = canonicalize({\n  type: incoming.type,\n  recipientId: incoming.recipientId,\n  eventId: incoming.eventId,\n  message: incoming.message,\n});\n\nconst canonical = [\n  'POST',\n  '/api/automation/notify',\n  String(timestamp),\n  eventId,\n  body,\n].join('\\n');\n\nconst signature = crypto.createHmac('sha256', SECRET).update(canonical).digest('hex');\n\nreturn [\n  {\n    json: {\n      // The original item is preserved so later nodes still see the event\n      // fields. The HTTP Request node replaces the item with the response,\n      // so without this the next node would see an undefined value.\n      ...incoming,\n      signedBody: body,\n      signedUrl: url,\n      signedHeaders: {\n        Authorization: 'Bearer ' + SECRET,\n        'Content-Type': 'application/json',\n        'x-lendloop-signature': 'sha256=' + signature,\n        'x-lendloop-timestamp': String(timestamp),\n        'x-lendloop-event-id': eventId,\n      },\n    },\n  },\n];"
-      },
-      "notes": "Signs the outgoing request before it is sent."
-    },
-    {
       "id": "ll000000-0000-4000-8000-000000000005",
       "name": "Notify user",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
       "position": [
         320,
         0
@@ -91,61 +77,16 @@
       "waitBetweenTries": 2000,
       "onError": "continueErrorOutput",
       "parameters": {
-        "method": "POST",
-        "url": "={{ $json.signedUrl }}",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "Authorization",
-              "value": "={{ $json.signedHeaders.Authorization }}"
-            },
-            {
-              "name": "Content-Type",
-              "value": "={{ $json.signedHeaders['Content-Type'] }}"
-            },
-            {
-              "name": "x-lendloop-signature",
-              "value": "={{ $json.signedHeaders['x-lendloop-signature'] }}"
-            },
-            {
-              "name": "x-lendloop-timestamp",
-              "value": "={{ $json.signedHeaders['x-lendloop-timestamp'] }}"
-            },
-            {
-              "name": "x-lendloop-event-id",
-              "value": "={{ $json.signedHeaders['x-lendloop-event-id'] }}"
-            }
-          ]
-        },
-        "options": {
-          "timeout": 10000
-        },
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ JSON.parse($json.signedBody) }}"
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Sign the request and send it.\n//\n// The signature covers the method, path, timestamp, event id and the body:\n//\n//     <METHOD>\\n<PATH>\\n<TIMESTAMP>\\n<EVENT-ID>\\n<BODY>\n//\n// Signing and sending happen in one node on purpose. n8n's HTTP Request node\n// replaces the item with its response, so a downstream node would lose the\n// fields it needs; reading them back from a named node would always pick\n// the first item, and a batch of loans would all get the first loan's\n// reminder. Here the item is left untouched, so each loan carries its own\n// data all the way through.\n//\n// The body is canonicalised before it is signed, so both sides agree on the\n// meaning of the body rather than on its literal bytes.\n//\n// The secret comes from the n8n environment. It is NEVER stored in this\n// workflow file.\nconst crypto = require('crypto');\n\nconst SECRET = $env.N8N_SHARED_SECRET;\n\nif (!SECRET) {\n  throw new Error('N8N_SHARED_SECRET is not configured in n8n.');\n}\n\n// The current item. Every field below comes from this item, so each loan in\n// a batch is handled with its own data.\n//\n// In \"run once for all items\" mode $json is the first input item, which is\n// what the fetch node wants; in \"run once for each item\" mode $json is the\n// item being processed.\nconst incoming = $json;\nconst url = $env.CONVEX_SITE_URL + '/api/automation/notify';\n\nconst timestamp = Date.now();\nconst eventId = incoming.eventId;\n\nfunction canonicalize(value) {\n  if (value === null || typeof value !== 'object') return JSON.stringify(value ?? null);\n  if (Array.isArray(value)) return '[' + value.map(canonicalize).join(',') + ']';\n  const keys = Object.keys(value).sort();\n  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalize(value[k])).join(',') + '}';\n}\n\n// A GET request has no body, so the signed body is the empty string.\nconst body = canonicalize({\n  type: incoming.type,\n  recipientId: incoming.recipientId,\n  eventId: incoming.eventId,\n  message: incoming.message,\n});\n\nconst canonical = [\n  'POST',\n  '/api/automation/notify',\n  String(timestamp),\n  eventId,\n  body,\n].join('\\n');\n\nconst signature = crypto.createHmac('sha256', SECRET).update(canonical).digest('hex');\n\nconst response = await this.helpers.httpRequest({\n  method: 'POST',\n  url,\n  body,\n  options: {\n    response: {\n      response: {\n        neverError: true,\n      },\n    },\n    timeout: 10000,\n  },\n  headers: {\n    Authorization: 'Bearer ' + SECRET,\n    'Content-Type': 'application/json',\n    'x-lendloop-signature': 'sha256=' + signature,\n    'x-lendloop-timestamp': String(timestamp),\n    'x-lendloop-event-id': eventId,\n  },\n});\n\n// The helper returns either the parsed body or a full response object,\n// depending on the options. Normalise both into the same shape.\nconst raw = response && response.body !== undefined ? response.body : response;\nconst statusCode =\n  response && response.statusCode !== undefined ? response.statusCode : 200;\n\n// The response is attached to the item without replacing it, so the\n// fields the next node needs are still there.\n//\n// This node runs once per item, so it returns a single item.\nreturn {\n  json: {\n    ...incoming,\n    httpStatus: statusCode,\n    httpBody: typeof raw === 'string' ? raw : JSON.stringify(raw ?? null),\n    httpOk: statusCode >= 200 && statusCode < 300,\n  },\n};\n"
       },
-      "notes": "Delivers the notification. In this reference implementation the Convex endpoint records a mock delivery; replace it with a real email provider in production."
-    },
-    {
-      "id": "ll-sign-request-notifications-json-Record-success",
-      "name": "Sign Record success",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
-      "position": [
-        360,
-        -120
-      ],
-      "parameters": {
-        "jsCode": "// Sign the outgoing request.\n//\n// The signature covers the method, path, timestamp, event id and the body:\n//\n//     <METHOD>\\n<PATH>\\n<TIMESTAMP>\\n<EVENT-ID>\\n<BODY>\n//\n// The body is signed here and sent unchanged, so the digest matches what\n// Convex recomputes.\n//\n// The event fields are read from the node that built the payload rather than\n// from the current item: the HTTP Request node replaces the item with its\n// response, so the current item cannot be relied on for them.\n//\n// The secret comes from the n8n environment. It is NEVER stored in this\n// workflow file.\nconst crypto = require('crypto');\n\nconst SECRET = $env.N8N_SHARED_SECRET;\n\nif (!SECRET) {\n  throw new Error('N8N_SHARED_SECRET is not configured in n8n.');\n}\n\nconst incoming = $('Build notification').first().json;\nconst url = $env.CONVEX_SITE_URL + '/api/automation/activity';\n\nconst timestamp = Date.now();\nconst eventId = 'activity-success:' + incoming.eventId;\n\n// Canonical JSON: object keys sorted, so both sides agree on the meaning of\n// the body rather than on its literal bytes. The HTTP Request node re-encodes\n// the body it is given, so the bytes it puts on the wire are not necessarily\n// the bytes signed here.\nfunction canonicalize(value) {\n  if (value === null || typeof value !== 'object') return JSON.stringify(value ?? null);\n  if (Array.isArray(value)) return '[' + value.map(canonicalize).join(',') + ']';\n  const keys = Object.keys(value).sort();\n  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalize(value[k])).join(',') + '}';\n}\n\n// The exact bytes that will be sent.\n//\n// A GET request has no body, so the signed body is the empty string. Signing\n// '{}' instead would not match what the server receives.\nconst body = canonicalize({\n  type: incoming.type,\n  status: 'success',\n  idempotencyKey: incoming.idempotencyKey,\n  requestId: incoming.requestId,\n  loanId: incoming.loanId,\n  eventId: incoming.eventId,\n  detail: 'Notification delivered',\n});\n\nconst canonical = [\n  'POST',\n  '/api/automation/activity',\n  String(timestamp),\n  eventId,\n  body,\n].join('\\n');\n\nconst signature = crypto.createHmac('sha256', SECRET).update(canonical).digest('hex');\n\nreturn [\n  {\n    json: {\n      // The original item is preserved so later nodes still see the event\n      // fields. The HTTP Request node replaces the item with the response,\n      // so without this the next node would see an undefined value.\n      ...incoming,\n      signedBody: body,\n      signedUrl: url,\n      signedHeaders: {\n        Authorization: 'Bearer ' + SECRET,\n        'Content-Type': 'application/json',\n        'x-lendloop-signature': 'sha256=' + signature,\n        'x-lendloop-timestamp': String(timestamp),\n        'x-lendloop-event-id': eventId,\n      },\n    },\n  },\n];"
-      },
-      "notes": "Signs the outgoing request before it is sent."
+      "notes": "Signs the request and sends it in one step, so the item keeps its fields."
     },
     {
       "id": "ll000000-0000-4000-8000-000000000006",
       "name": "Record success",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
       "position": [
         540,
         -120
@@ -155,61 +96,16 @@
       "waitBetweenTries": 2000,
       "onError": "continueErrorOutput",
       "parameters": {
-        "method": "POST",
-        "url": "={{ $json.signedUrl }}",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "Authorization",
-              "value": "={{ $json.signedHeaders.Authorization }}"
-            },
-            {
-              "name": "Content-Type",
-              "value": "={{ $json.signedHeaders['Content-Type'] }}"
-            },
-            {
-              "name": "x-lendloop-signature",
-              "value": "={{ $json.signedHeaders['x-lendloop-signature'] }}"
-            },
-            {
-              "name": "x-lendloop-timestamp",
-              "value": "={{ $json.signedHeaders['x-lendloop-timestamp'] }}"
-            },
-            {
-              "name": "x-lendloop-event-id",
-              "value": "={{ $json.signedHeaders['x-lendloop-event-id'] }}"
-            }
-          ]
-        },
-        "options": {
-          "timeout": 10000
-        },
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ JSON.parse($json.signedBody) }}"
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Sign the request and send it.\n//\n// The signature covers the method, path, timestamp, event id and the body:\n//\n//     <METHOD>\\n<PATH>\\n<TIMESTAMP>\\n<EVENT-ID>\\n<BODY>\n//\n// Signing and sending happen in one node on purpose. n8n's HTTP Request node\n// replaces the item with its response, so a downstream node would lose the\n// fields it needs; reading them back from a named node would always pick\n// the first item, and a batch of loans would all get the first loan's\n// reminder. Here the item is left untouched, so each loan carries its own\n// data all the way through.\n//\n// The body is canonicalised before it is signed, so both sides agree on the\n// meaning of the body rather than on its literal bytes.\n//\n// The secret comes from the n8n environment. It is NEVER stored in this\n// workflow file.\nconst crypto = require('crypto');\n\nconst SECRET = $env.N8N_SHARED_SECRET;\n\nif (!SECRET) {\n  throw new Error('N8N_SHARED_SECRET is not configured in n8n.');\n}\n\n// The current item. Every field below comes from this item, so each loan in\n// a batch is handled with its own data.\n//\n// In \"run once for all items\" mode $json is the first input item, which is\n// what the fetch node wants; in \"run once for each item\" mode $json is the\n// item being processed.\nconst incoming = $json;\nconst url = $env.CONVEX_SITE_URL + '/api/automation/activity';\n\nconst timestamp = Date.now();\nconst eventId = 'activity-success:' + incoming.eventId;\n\nfunction canonicalize(value) {\n  if (value === null || typeof value !== 'object') return JSON.stringify(value ?? null);\n  if (Array.isArray(value)) return '[' + value.map(canonicalize).join(',') + ']';\n  const keys = Object.keys(value).sort();\n  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalize(value[k])).join(',') + '}';\n}\n\n// A GET request has no body, so the signed body is the empty string.\nconst body = canonicalize({\n  type: incoming.type,\n  status: 'success',\n  idempotencyKey: incoming.idempotencyKey,\n  requestId: incoming.requestId,\n  loanId: incoming.loanId,\n  eventId: incoming.eventId,\n  detail: 'Notification delivered',\n});\n\nconst canonical = [\n  'POST',\n  '/api/automation/activity',\n  String(timestamp),\n  eventId,\n  body,\n].join('\\n');\n\nconst signature = crypto.createHmac('sha256', SECRET).update(canonical).digest('hex');\n\nconst response = await this.helpers.httpRequest({\n  method: 'POST',\n  url,\n  body,\n  options: {\n    response: {\n      response: {\n        neverError: true,\n      },\n    },\n    timeout: 10000,\n  },\n  headers: {\n    Authorization: 'Bearer ' + SECRET,\n    'Content-Type': 'application/json',\n    'x-lendloop-signature': 'sha256=' + signature,\n    'x-lendloop-timestamp': String(timestamp),\n    'x-lendloop-event-id': eventId,\n  },\n});\n\n// The helper returns either the parsed body or a full response object,\n// depending on the options. Normalise both into the same shape.\nconst raw = response && response.body !== undefined ? response.body : response;\nconst statusCode =\n  response && response.statusCode !== undefined ? response.statusCode : 200;\n\n// The response is attached to the item without replacing it, so the\n// fields the next node needs are still there.\n//\n// This node runs once per item, so it returns a single item.\nreturn {\n  json: {\n    ...incoming,\n    httpStatus: statusCode,\n    httpBody: typeof raw === 'string' ? raw : JSON.stringify(raw ?? null),\n    httpOk: statusCode >= 200 && statusCode < 300,\n  },\n};\n"
       },
-      "notes": "Writes the outcome back to Convex. The idempotency key makes retries safe."
-    },
-    {
-      "id": "ll-sign-request-notifications-json-Record-failure",
-      "name": "Sign Record failure",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
-      "position": [
-        360,
-        120
-      ],
-      "parameters": {
-        "jsCode": "// Sign the outgoing request.\n//\n// The signature covers the method, path, timestamp, event id and the body:\n//\n//     <METHOD>\\n<PATH>\\n<TIMESTAMP>\\n<EVENT-ID>\\n<BODY>\n//\n// The body is signed here and sent unchanged, so the digest matches what\n// Convex recomputes.\n//\n// The event fields are read from the node that built the payload rather than\n// from the current item: the HTTP Request node replaces the item with its\n// response, so the current item cannot be relied on for them.\n//\n// The secret comes from the n8n environment. It is NEVER stored in this\n// workflow file.\nconst crypto = require('crypto');\n\nconst SECRET = $env.N8N_SHARED_SECRET;\n\nif (!SECRET) {\n  throw new Error('N8N_SHARED_SECRET is not configured in n8n.');\n}\n\nconst incoming = $('Build notification').first().json;\nconst url = $env.CONVEX_SITE_URL + '/api/automation/activity';\n\nconst timestamp = Date.now();\nconst eventId = 'activity-failure:' + incoming.eventId;\n\n// Canonical JSON: object keys sorted, so both sides agree on the meaning of\n// the body rather than on its literal bytes. The HTTP Request node re-encodes\n// the body it is given, so the bytes it puts on the wire are not necessarily\n// the bytes signed here.\nfunction canonicalize(value) {\n  if (value === null || typeof value !== 'object') return JSON.stringify(value ?? null);\n  if (Array.isArray(value)) return '[' + value.map(canonicalize).join(',') + ']';\n  const keys = Object.keys(value).sort();\n  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalize(value[k])).join(',') + '}';\n}\n\n// The exact bytes that will be sent.\n//\n// A GET request has no body, so the signed body is the empty string. Signing\n// '{}' instead would not match what the server receives.\nconst body = canonicalize({\n  type: incoming.type,\n  status: 'failed',\n  idempotencyKey: incoming.idempotencyKey + ':failed',\n  requestId: incoming.requestId,\n  loanId: incoming.loanId,\n  eventId: incoming.eventId,\n  detail: 'Notification delivery failed',\n});\n\nconst canonical = [\n  'POST',\n  '/api/automation/activity',\n  String(timestamp),\n  eventId,\n  body,\n].join('\\n');\n\nconst signature = crypto.createHmac('sha256', SECRET).update(canonical).digest('hex');\n\nreturn [\n  {\n    json: {\n      // The original item is preserved so later nodes still see the event\n      // fields. The HTTP Request node replaces the item with the response,\n      // so without this the next node would see an undefined value.\n      ...incoming,\n      signedBody: body,\n      signedUrl: url,\n      signedHeaders: {\n        Authorization: 'Bearer ' + SECRET,\n        'Content-Type': 'application/json',\n        'x-lendloop-signature': 'sha256=' + signature,\n        'x-lendloop-timestamp': String(timestamp),\n        'x-lendloop-event-id': eventId,\n      },\n    },\n  },\n];"
-      },
-      "notes": "Signs the outgoing request before it is sent."
+      "notes": "Signs the request and sends it in one step, so the item keeps its fields."
     },
     {
       "id": "ll000000-0000-4000-8000-000000000007",
       "name": "Record failure",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
       "position": [
         540,
         120
@@ -218,41 +114,10 @@
       "maxTries": 2,
       "waitBetweenTries": 2000,
       "parameters": {
-        "method": "POST",
-        "url": "={{ $json.signedUrl }}",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "Authorization",
-              "value": "={{ $json.signedHeaders.Authorization }}"
-            },
-            {
-              "name": "Content-Type",
-              "value": "={{ $json.signedHeaders['Content-Type'] }}"
-            },
-            {
-              "name": "x-lendloop-signature",
-              "value": "={{ $json.signedHeaders['x-lendloop-signature'] }}"
-            },
-            {
-              "name": "x-lendloop-timestamp",
-              "value": "={{ $json.signedHeaders['x-lendloop-timestamp'] }}"
-            },
-            {
-              "name": "x-lendloop-event-id",
-              "value": "={{ $json.signedHeaders['x-lendloop-event-id'] }}"
-            }
-          ]
-        },
-        "options": {
-          "timeout": 10000
-        },
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ JSON.parse($json.signedBody) }}"
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Sign the request and send it.\n//\n// The signature covers the method, path, timestamp, event id and the body:\n//\n//     <METHOD>\\n<PATH>\\n<TIMESTAMP>\\n<EVENT-ID>\\n<BODY>\n//\n// Signing and sending happen in one node on purpose. n8n's HTTP Request node\n// replaces the item with its response, so a downstream node would lose the\n// fields it needs; reading them back from a named node would always pick\n// the first item, and a batch of loans would all get the first loan's\n// reminder. Here the item is left untouched, so each loan carries its own\n// data all the way through.\n//\n// The body is canonicalised before it is signed, so both sides agree on the\n// meaning of the body rather than on its literal bytes.\n//\n// The secret comes from the n8n environment. It is NEVER stored in this\n// workflow file.\nconst crypto = require('crypto');\n\nconst SECRET = $env.N8N_SHARED_SECRET;\n\nif (!SECRET) {\n  throw new Error('N8N_SHARED_SECRET is not configured in n8n.');\n}\n\n// The current item. Every field below comes from this item, so each loan in\n// a batch is handled with its own data.\n//\n// In \"run once for all items\" mode $json is the first input item, which is\n// what the fetch node wants; in \"run once for each item\" mode $json is the\n// item being processed.\nconst incoming = $json;\nconst url = $env.CONVEX_SITE_URL + '/api/automation/activity';\n\nconst timestamp = Date.now();\nconst eventId = 'activity-failure:' + incoming.eventId;\n\nfunction canonicalize(value) {\n  if (value === null || typeof value !== 'object') return JSON.stringify(value ?? null);\n  if (Array.isArray(value)) return '[' + value.map(canonicalize).join(',') + ']';\n  const keys = Object.keys(value).sort();\n  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalize(value[k])).join(',') + '}';\n}\n\n// A GET request has no body, so the signed body is the empty string.\nconst body = canonicalize({\n  type: incoming.type,\n  status: 'failed',\n  idempotencyKey: incoming.idempotencyKey + ':failed',\n  requestId: incoming.requestId,\n  loanId: incoming.loanId,\n  eventId: incoming.eventId,\n  detail: 'Notification delivery failed',\n});\n\nconst canonical = [\n  'POST',\n  '/api/automation/activity',\n  String(timestamp),\n  eventId,\n  body,\n].join('\\n');\n\nconst signature = crypto.createHmac('sha256', SECRET).update(canonical).digest('hex');\n\nconst response = await this.helpers.httpRequest({\n  method: 'POST',\n  url,\n  body,\n  options: {\n    response: {\n      response: {\n        neverError: true,\n      },\n    },\n    timeout: 10000,\n  },\n  headers: {\n    Authorization: 'Bearer ' + SECRET,\n    'Content-Type': 'application/json',\n    'x-lendloop-signature': 'sha256=' + signature,\n    'x-lendloop-timestamp': String(timestamp),\n    'x-lendloop-event-id': eventId,\n  },\n});\n\n// The helper returns either the parsed body or a full response object,\n// depending on the options. Normalise both into the same shape.\nconst raw = response && response.body !== undefined ? response.body : response;\nconst statusCode =\n  response && response.statusCode !== undefined ? response.statusCode : 200;\n\n// The response is attached to the item without replacing it, so the\n// fields the next node needs are still there.\n//\n// This node runs once per item, so it returns a single item.\nreturn {\n  json: {\n    ...incoming,\n    httpStatus: statusCode,\n    httpBody: typeof raw === 'string' ? raw : JSON.stringify(raw ?? null),\n    httpOk: statusCode >= 200 && statusCode < 300,\n  },\n};\n"
       },
-      "notes": "Marks the failure in Convex so it is visible in the dashboard."
+      "notes": "Signs the request and sends it in one step, so the item keeps its fields."
     },
     {
       "id": "ll000000-0000-4000-8000-000000000008",
@@ -308,7 +173,7 @@
       "main": [
         [
           {
-            "node": "Sign Notify user",
+            "node": "Notify user",
             "type": "main",
             "index": 0
           }
@@ -319,14 +184,14 @@
       "main": [
         [
           {
-            "node": "Sign Record success",
+            "node": "Record success",
             "type": "main",
             "index": 0
           }
         ],
         [
           {
-            "node": "Sign Record failure",
+            "node": "Record failure",
             "type": "main",
             "index": 0
           }
@@ -349,39 +214,6 @@
         [
           {
             "node": "Respond",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Sign Notify user": {
-      "main": [
-        [
-          {
-            "node": "Notify user",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Sign Record success": {
-      "main": [
-        [
-          {
-            "node": "Record success",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Sign Record failure": {
-      "main": [
-        [
-          {
-            "node": "Record failure",
             "type": "main",
             "index": 0
           }

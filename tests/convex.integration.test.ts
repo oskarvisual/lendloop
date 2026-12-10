@@ -518,6 +518,62 @@ describe("request lifecycle", () => {
     expect(incoming).toHaveLength(2);
   });
 
+  it("refuses a request that overlaps an existing loan", async () => {
+    const { t, alice, bob } = setup();
+    const { toolId } = await alice.mutation(api.tools.createTool, {
+      name: "Drill",
+      category: "power-tools",
+    });
+
+    const { requestId } = await bob.mutation(api.requests.createRequest, {
+      toolId,
+      startDate: TOMORROW,
+      endDate: NEXT_WEEK,
+    });
+    await alice.mutation(api.requests.approveRequest, { requestId });
+
+    // A second request for overlapping dates is refused, because the tool is
+    // already booked for that range.
+    const mallory = t.withIdentity({ subject: "clerk_other", name: "Other" });
+    await expect(
+      mallory.mutation(api.requests.createRequest, {
+        toolId,
+        startDate: NEXT_WEEK,
+        endDate: MUCH_LATER,
+      }),
+    ).rejects.toThrow(/already booked for those dates/i);
+  });
+
+  it("allows approving a second request for different dates", async () => {
+    const { t, alice, bob } = setup();
+    const { toolId } = await alice.mutation(api.tools.createTool, {
+      name: "Drill",
+      category: "power-tools",
+    });
+
+    const { requestId } = await bob.mutation(api.requests.createRequest, {
+      toolId,
+      startDate: TOMORROW,
+      endDate: NEXT_WEEK,
+    });
+    await alice.mutation(api.requests.approveRequest, { requestId });
+
+    // A booking for a later week is a legitimate future reservation.
+    const mallory = t.withIdentity({ subject: "clerk_other", name: "Other" });
+    const { requestId: later } = await mallory.mutation(
+      api.requests.createRequest,
+      {
+        toolId,
+        startDate: MUCH_LATER,
+        endDate: "2099-01-20",
+      },
+    );
+    await alice.mutation(api.requests.approveRequest, { requestId: later });
+
+    const incoming = await alice.query(api.requests.listIncomingRequests, {});
+    expect(incoming.filter((r) => r.status === "approved")).toHaveLength(2);
+  });
+
   it("allows adjacent requests that do not overlap", async () => {
     const { t, alice, bob } = setup();
     const { toolId } = await alice.mutation(api.tools.createTool, {

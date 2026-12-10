@@ -20,19 +20,23 @@ if (!build) {
   throw new Error("Could not find the 'Build reminder' node.");
 }
 
-build.parameters.jsCode = `// Build one reminder per overdue loan.
+build.parameters.jsCode = `// Build the reminder for one overdue loan.
+//
+// The fetch node emits one item per loan, so each item is already a single
+// loan and keeps its own data through the rest of the workflow.
 //
 // The idempotency key comes from Convex: it owns the loan timezone, so it is
 // the only component that can compute the correct local calendar day. Deriving
 // the day here (in UTC) could disagree with Convex and produce a second
-// reminder row for the same day.
+// reminder row for the same calendar day.
 //
 // Convex stores one activity row per key, so running the workflow twice in one
 // day can never produce two reminders for the same loan.
-const response = $input.first().json;
-const loans = response.loans ?? [];
+const loan = $json;
 
-return loans.map((loan) => ({
+// One execution per loan, so this node returns a single item. Returning an
+// array here would be rejected in "run once for each item" mode.
+return {
   json: {
     loanId: loan.loanId,
     borrowerId: loan.borrowerId,
@@ -42,7 +46,10 @@ return loans.map((loan) => ({
     eventId: \`reminder:\${loan.loanId}:\${loan.idempotencyKey.split(':').pop()}\`,
     message: \`Reminder: "\${loan.toolName ?? 'the item'}" is overdue.\`,
   },
-}));`;
+};`;
+
+// One execution per loan, so each loan keeps its own data.
+build.parameters.mode = "runOnceForEachItem";
 
 fs.writeFileSync(filePath, `${JSON.stringify(workflow, null, 2)}\n`);
 console.log("patched: overdue reminders now use Convex's idempotency key");

@@ -187,12 +187,45 @@ export default defineSchema({
   /**
    * Events that have been handed to the automation layer.
    *
-   * A claim is taken *before* the event is sent, so a retry cannot deliver
-   * the same notification twice. Rows are small and are pruned after a
-   * retention window.
+   * A claim is a **lease**: it is taken before the event is sent and released
+   * again if the attempt fails, so a scheduled retry can take it. A lease that
+   * expires without completing is recoverable, so a crashed attempt does not
+   * strand the event.
+   *
+   * `state: "delivered"` is terminal — the event is never sent again.
    */
   deliveryClaims: defineTable({
     eventId: v.string(),
+    state: v.optional(
+      v.union(v.literal("pending"), v.literal("delivered"), v.literal("released")),
+    ),
+    attempt: v.optional(v.number()),
+    /** Identifies the attempt that owns the lease. */
+    leaseToken: v.optional(v.string()),
+    claimedAt: v.optional(v.number()),
+    /** When the lease expires and another attempt may take it. */
+    expiresAt: v.optional(v.number()),
+    completedAt: v.optional(v.number()),
     createdAt: v.number(),
-  }).index("by_eventId", ["eventId"]),
+  })
+    .index("by_eventId", ["eventId"])
+    .index("by_state", ["state"]),
+
+  /**
+   * Results of completed automation operations.
+   *
+   * Keyed by the operation's idempotency key. A caller that repeats a
+   * request gets the stored result back instead of a conflict, so a lost
+   * response does not turn into a failed operation.
+   */
+  operationResults: defineTable({
+    idempotencyKey: v.string(),
+    eventId: v.optional(v.string()),
+    status: v.number(),
+    response: v.optional(v.string()),
+    expiresAt: v.number(),
+    createdAt: v.number(),
+  })
+    .index("by_idempotencyKey", ["idempotencyKey"])
+    .index("by_expiresAt", ["expiresAt"]),
 });

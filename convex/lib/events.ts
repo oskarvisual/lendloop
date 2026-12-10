@@ -68,7 +68,7 @@ export async function emitEvent(
   if (input.startDate !== undefined) event.startDate = input.startDate;
   if (input.dueDate !== undefined) event.dueDate = input.dueDate;
 
-  await ctx.scheduler.runAfter(0, internal.automation.deliverEvent, { event });
+  await ctx.scheduler.runAfter(0, internal.delivery.deliverEvent, { event });
 }
 
 /**

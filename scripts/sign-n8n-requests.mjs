@@ -1,15 +1,13 @@
-// Adds request signing to the HTTP Request nodes in the n8n workflows.
+// Replaces the "sign" + "HTTP Request" node pairs with a single Code node
+// that signs the request and sends it.
 //
-// n8n -> Convex calls must carry the same signature scheme as the reverse
-// direction:
+// Why one node: n8n's HTTP Request node replaces the item with its response.
+// A downstream node therefore loses the fields it needs, and reading them
+// back with $('Some node').first() always picks the *first* item — so a batch
+// of loans would all get the first loan's reminder.
 //
-//     <METHOD>\n<PATH>\n<TIMESTAMP>\n<EVENT-ID>\n<BODY>
-//
-// The body is signed *before* it is sent, so the Code node builds the
-// canonical string and the HTTP Request node sends it unchanged.
-//
-// The shared secret is read from the n8n environment; it is never stored in
-// the workflow file.
+// Keeping the sign and the send in one Code node leaves the item untouched,
+// so every item in the batch carries its own data all the way through.
 //
 // Usage: node scripts/sign-n8n-requests.mjs
 import fs from "node:fs";
@@ -18,30 +16,41 @@ import path from "node:path";
 const WORKFLOW_DIR = path.join(import.meta.dirname, "..", "n8n", "workflows");
 
 /**
- * The Code node that produces the signed request.
+ * The Code node that signs and sends one request.
  *
- * It returns the canonical body plus the headers the HTTP Request node needs.
+ * `bodyFields` is the JSON body, `eventIdExpression` produces the event id
+ * for this item, and `source` is unused: the current item is the source.
  */
-function signingCode({
+function sendCode({
   bodyFields,
   eventIdExpression,
   path,
   method,
-  source,
   isGet,
+  expandLoans,
 }) {
-  return `// Sign the outgoing request.
+  // The fetch node emits one item per loan, so each loan becomes its own
+  // iteration through the batch and keeps its own data. Every other node
+  // attaches the response to the item without replacing it.
+  const returnBlock = expandLoans
+    ? `// One item per loan.\nconst parsed = typeof raw === 'string'\n  ? JSON.parse(raw)\n  : (raw ?? {});\nconst loans = parsed.loans ?? [];\n\nreturn loans.map((loan) => ({\n  json: {\n    ...loan,\n    httpStatus: statusCode,\n    httpOk: statusCode >= 200 && statusCode < 300,\n  },\n}));`
+    : `// The response is attached to the item without replacing it, so the\n// fields the next node needs are still there.\n//\n// This node runs once per item, so it returns a single item.\nreturn {\n  json: {\n    ...incoming,\n    httpStatus: statusCode,\n    httpBody: typeof raw === 'string' ? raw : JSON.stringify(raw ?? null),\n    httpOk: statusCode >= 200 && statusCode < 300,\n  },\n};`;
+
+  return `// Sign the request and send it.
 //
 // The signature covers the method, path, timestamp, event id and the body:
 //
 //     <METHOD>\\n<PATH>\\n<TIMESTAMP>\\n<EVENT-ID>\\n<BODY>
 //
-// The body is signed here and sent unchanged, so the digest matches what
-// Convex recomputes.
+// Signing and sending happen in one node on purpose. n8n's HTTP Request node
+// replaces the item with its response, so a downstream node would lose the
+// fields it needs; reading them back from a named node would always pick
+// the first item, and a batch of loans would all get the first loan's
+// reminder. Here the item is left untouched, so each loan carries its own
+// data all the way through.
 //
-// The event fields are read from the node that built the payload rather than
-// from the current item: the HTTP Request node replaces the item with its
-// response, so the current item cannot be relied on for them.
+// The body is canonicalised before it is signed, so both sides agree on the
+// meaning of the body rather than on its literal bytes.
 //
 // The secret comes from the n8n environment. It is NEVER stored in this
 // workflow file.
@@ -53,16 +62,18 @@ if (!SECRET) {
   throw new Error('N8N_SHARED_SECRET is not configured in n8n.');
 }
 
-const incoming = ${source}.first().json;
+// The current item. Every field below comes from this item, so each loan in
+// a batch is handled with its own data.
+//
+// In "run once for all items" mode $json is the first input item, which is
+// what the fetch node wants; in "run once for each item" mode $json is the
+// item being processed.
+const incoming = $json;
 const url = $env.CONVEX_SITE_URL + '${path}';
 
 const timestamp = Date.now();
 const eventId = ${eventIdExpression};
 
-// Canonical JSON: object keys sorted, so both sides agree on the meaning of
-// the body rather than on its literal bytes. The HTTP Request node re-encodes
-// the body it is given, so the bytes it puts on the wire are not necessarily
-// the bytes signed here.
 function canonicalize(value) {
   if (value === null || typeof value !== 'object') return JSON.stringify(value ?? null);
   if (Array.isArray(value)) return '[' + value.map(canonicalize).join(',') + ']';
@@ -70,10 +81,7 @@ function canonicalize(value) {
   return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalize(value[k])).join(',') + '}';
 }
 
-// The exact bytes that will be sent.
-//
-// A GET request has no body, so the signed body is the empty string. Signing
-// '{}' instead would not match what the server receives.
+// A GET request has no body, so the signed body is the empty string.
 const body = ${isGet ? "''" : `canonicalize(${bodyFields})`};
 
 const canonical = [
@@ -86,29 +94,39 @@ const canonical = [
 
 const signature = crypto.createHmac('sha256', SECRET).update(canonical).digest('hex');
 
-return [
-  {
-    json: {
-      // The original item is preserved so later nodes still see the event
-      // fields. The HTTP Request node replaces the item with the response,
-      // so without this the next node would see an undefined value.
-      ...incoming,
-      signedBody: body,
-      signedUrl: url,
-      signedHeaders: {
-        Authorization: 'Bearer ' + SECRET,
-        'Content-Type': 'application/json',
-        'x-lendloop-signature': 'sha256=' + signature,
-        'x-lendloop-timestamp': String(timestamp),
-        'x-lendloop-event-id': eventId,
+const response = await this.helpers.httpRequest({
+  method: '${method}',
+  url,
+  body,
+  options: {
+    response: {
+      response: {
+        neverError: true,
       },
     },
+    timeout: 10000,
   },
-];`;
+  headers: {
+    Authorization: 'Bearer ' + SECRET,
+    'Content-Type': 'application/json',
+    'x-lendloop-signature': 'sha256=' + signature,
+    'x-lendloop-timestamp': String(timestamp),
+    'x-lendloop-event-id': eventId,
+  },
+});
+
+// The helper returns either the parsed body or a full response object,
+// depending on the options. Normalise both into the same shape.
+const raw = response && response.body !== undefined ? response.body : response;
+const statusCode =
+  response && response.statusCode !== undefined ? response.statusCode : 200;
+
+${returnBlock}
+`;
 }
 
 /**
- * Each write-back node needs its own event id so a retry of one node cannot
+ * Each operation needs its own event id so a retry of one operation cannot
  * be mistaken for a retry of another.
  */
 const NODES = [
@@ -116,10 +134,6 @@ const NODES = [
     workflow: "request-notifications.json",
     name: "Notify user",
     path: "/api/automation/notify",
-    // The event fields come from the node that built the notification. The
-    // HTTP Request node replaces the item with its response, so the current
-    // item cannot be relied on for them.
-    source: "$('Build notification')",
     bodyFields: `{
   type: incoming.type,
   recipientId: incoming.recipientId,
@@ -132,7 +146,6 @@ const NODES = [
     workflow: "request-notifications.json",
     name: "Record success",
     path: "/api/automation/activity",
-    source: "$('Build notification')",
     bodyFields: `{
   type: incoming.type,
   status: 'success',
@@ -148,7 +161,6 @@ const NODES = [
     workflow: "request-notifications.json",
     name: "Record failure",
     path: "/api/automation/activity",
-    source: "$('Build notification')",
     bodyFields: `{
   type: incoming.type,
   status: 'failed',
@@ -165,15 +177,14 @@ const NODES = [
     name: "Fetch overdue loans",
     path: "/api/automation/overdue-loans",
     method: "GET",
-    source: "$('Daily schedule')",
     bodyFields: "{}",
-    eventIdExpression: "'overdue-list:' + Date.now()",
+    eventIdExpression: "'overdue-list:' + timestamp",
+    expandLoans: true,
   },
   {
     workflow: "overdue-reminders.json",
     name: "Send reminder",
     path: "/api/automation/notify",
-    source: "$('Build reminder')",
     bodyFields: `{
   type: 'loan.reminder_sent',
   recipientId: incoming.borrowerId,
@@ -186,7 +197,6 @@ const NODES = [
     workflow: "overdue-reminders.json",
     name: "Record reminder",
     path: "/api/automation/activity",
-    source: "$('Build reminder')",
     bodyFields: `{
   type: 'loan.reminder_sent',
   status: 'success',
@@ -201,7 +211,6 @@ const NODES = [
     workflow: "overdue-reminders.json",
     name: "Record failure",
     path: "/api/automation/activity",
-    source: "$('Build reminder')",
     bodyFields: `{
   type: 'loan.reminder_sent',
   status: 'failed',
@@ -227,87 +236,65 @@ for (const spec of NODES) {
   const method = spec.method ?? "POST";
   const isGet = method === "GET";
 
-  // The HTTP Request node now consumes the signed values from the Code node.
+  // The HTTP Request node becomes a Code node that signs and sends.
+  httpNode.type = "n8n-nodes-base.code";
+  httpNode.typeVersion = 2;
   httpNode.parameters = {
-    method,
-    url: "={{ $json.signedUrl }}",
-    sendHeaders: true,
-    headerParameters: {
-      parameters: [
-        { name: "Authorization", value: "={{ $json.signedHeaders.Authorization }}" },
-        { name: "Content-Type", value: "={{ $json.signedHeaders['Content-Type'] }}" },
-        {
-          name: "x-lendloop-signature",
-          value: "={{ $json.signedHeaders['x-lendloop-signature'] }}",
-        },
-        {
-          name: "x-lendloop-timestamp",
-          value: "={{ $json.signedHeaders['x-lendloop-timestamp'] }}",
-        },
-        {
-          name: "x-lendloop-event-id",
-          value: "={{ $json.signedHeaders['x-lendloop-event-id'] }}",
-        },
-      ],
-    },
-    options: { timeout: 10000 },
+    // The fetch node runs once for the whole list and expands it into one
+    // item per loan. Every other node runs once per item, so each loan is
+    // signed and sent on its own, with its own event id. In "run once for all
+    // items" mode those nodes would run once for the whole batch and only
+    // the first item would be used.
+    mode: spec.expandLoans ? "runOnceForAllItems" : "runOnceForEachItem",
+    jsCode: sendCode({
+      bodyFields: spec.bodyFields,
+      eventIdExpression: spec.eventIdExpression,
+      path: spec.path,
+      method,
+      isGet,
+      expandLoans: spec.expandLoans ?? false,
+    }),
   };
+  httpNode.notes =
+    "Signs the request and sends it in one step, so the item keeps its fields.";
 
-  if (!isGet) {
-    httpNode.parameters.sendBody = true;
-    // The body is sent as a JSON object. n8n serialises it, and Convex
-    // canonicalises the parsed body before verifying the signature, so the
-    // two sides agree on the meaning of the body rather than on its literal
-    // bytes.
-    httpNode.parameters.specifyBody = "json";
-    httpNode.parameters.jsonBody = "={{ JSON.parse($json.signedBody) }}";
-  }
+  // The separate "Sign X" node is no longer needed: the send node signs.
+  const signNodeName = `Sign ${spec.name}`;
+  workflow.nodes = workflow.nodes.filter((n) => n.name !== signNodeName);
 
-  // Insert a Code node right before the HTTP Request node that signs it.
-  const signNode = {
-    id: `ll-sign-${spec.workflow}-${spec.name}`.replace(/[^a-z0-9-]/gi, "-"),
-    name: `Sign ${spec.name}`,
-    type: "n8n-nodes-base.code",
-    typeVersion: 2,
-    position: [
-      (httpNode.position?.[0] ?? 0) - 180,
-      httpNode.position?.[1] ?? 0,
-    ],
-    parameters: {
-      jsCode: signingCode({
-        bodyFields: spec.bodyFields,
-        eventIdExpression: spec.eventIdExpression,
-        path: spec.path,
-        method,
-        // The node the event fields are read from.
-        source: spec.source,
-        isGet,
-      }),
-    },
-    notes: "Signs the outgoing request before it is sent.",
-  };
-
-  const nodes = workflow.nodes.filter((n) => n.name !== signNode.name);
-  const index = nodes.findIndex((n) => n.name === spec.name);
-  nodes.splice(index, 0, signNode);
-  workflow.nodes = nodes;
-
-  // Rewire the incoming edge to go through the signing node.
+  // Rewire: anything that pointed at the sign node now points at the send
+  // node, and the sign node's outgoing edge is dropped.
   const connections = workflow.connections ?? {};
   for (const conn of Object.values(connections)) {
-    const main = conn.main ?? [];
-    for (const outputs of main) {
+    for (const outputs of conn.main ?? []) {
       for (const target of outputs ?? []) {
-        if (target.node === spec.name) {
-          target.node = signNode.name;
+        if (target.node === signNodeName) {
+          target.node = spec.name;
         }
       }
     }
   }
-  connections[signNode.name] = {
-    main: [[{ node: spec.name, type: "main", index: 0 }]],
-  };
+  delete connections[signNodeName];
   workflow.connections = connections;
+
+  // The fetch node now emits one item per loan, so the batch split is
+  // redundant: each loan is already its own item and flows straight
+  // through the rest of the workflow.
+  if (spec.expandLoans) {
+    workflow.nodes = workflow.nodes.filter((n) => n.name !== "Split loans");
+    delete connections["Split loans"];
+
+    // Whatever fed the split now feeds the node that followed it.
+    for (const conn of Object.values(connections)) {
+      for (const outputs of conn.main ?? []) {
+        for (const target of outputs ?? []) {
+          if (target.node === "Split loans") {
+            target.node = "Build reminder";
+          }
+        }
+      }
+    }
+  }
 
   fs.writeFileSync(filePath, `${JSON.stringify(workflow, null, 2)}\n`);
   console.log(`patched ${spec.workflow}:${spec.name}`);

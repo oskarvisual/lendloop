@@ -375,6 +375,25 @@ Two details worth spelling out:
   tool back; the lender can also close it, so an unresponsive borrower cannot
   keep a loan open forever.
 
+### The reservation rule
+
+A tool can be booked for **several date ranges at once**, as long as they do
+not overlap.
+
+- Creating a request is refused when an existing **loan** or **open request**
+  covers any of the requested days.
+- Approving a request is refused when an existing **loan** covers any of
+  those days. The check and the insert happen in the same transaction, so two
+  approvals racing on the same dates cannot both succeed.
+
+So a tool can be lent this weekend and booked for a week in June, and both
+requests can be pending at the same time. Two requests for the *same* weekend
+cannot.
+
+This is a deliberate simplification. A richer model — a queue of requests per
+date range, partial overlaps, a waitlist — would be a product change, not a
+bug fix, and would need its own tests.
+
 Admin promotion uses the internal `users.grantRole` mutation. There is **no**
 public self-promotion path; an existing admin promotes other users through
 `users.setUserFlags`.
@@ -403,21 +422,105 @@ A failed delivery is recorded in Convex as
 
 A daily cron (09:00 server time) starts the run.
 
-1. n8n fetches the overdue loans from Convex, authenticating with the shared
-   secret.
-2. Convex supplies the idempotency key for each loan:
+1. The fetch node calls Convex and emits **one item per overdue loan**.
+2. Every following node runs **once per item**, so each loan keeps its own
+   `loanId`, `borrowerId`, message and idempotency key all the way through.
+3. Convex supplies the idempotency key for each loan:
    **`<loanId>:reminder:<YYYY-MM-DD>`**, where the day is the borrower's local
    day. n8n uses the key verbatim rather than deriving its own, so the two
    can never disagree about the calendar day.
-3. n8n sends the reminder and writes back the activity.
-4. Because the key is derived from the day, running the workflow twice in one
+4. n8n sends the reminder and writes back the activity.
+5. Because the key is derived from the day, running the workflow twice in one
    day updates the same row instead of creating a second reminder.
 
-The loan detail page shows the result as *"Reminder sent 2 days ago"*.
+> The workflows are **generated** by the scripts in `scripts/`, not hand-edited.
+> Run `./scripts/build-n8n-workflows.sh` after changing the signing scheme;
+> it starts from the committed base and verifies that the generated
+> JavaScript parses.
 
-### Signing, precisely
+### What is actually guaranteed
 
-The signature covers a canonical string built from the request:
+| Property              | Guarantee                                                                 | Notes                                                              |
+| --------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| **At least once**      | A failed delivery is retried with exponential backoff (3 attempts).          | The lease is released *before* the retry is scheduled.              |
+| **Not lost**           | A delivery that exhausts its attempts is recorded as a failed activity.     | It is visible in the dashboard and can be re-delivered.             |
+| **Not double-delivered by Convex** | A lease stops two Convex attempts from delivering at once.     | `delivered` is terminal; a lease that expires is recoverable.       |
+| **Not double-recorded** | The effect and its result are written in one transaction.               | A repeat returns the stored result.                                |
+| **Replay-resistant**  | The signature covers method, path, timestamp, event id and body.          | A captured request cannot be moved or refreshed.                    |
+
+### What is *not* guaranteed
+
+**Delivery is not exactly-once.** The lease stops two *Convex* attempts from
+delivering the same event at the same time, but it cannot stop this sequence:
+
+1. Convex sends the webhook to n8n.
+2. n8n processes it and sends the notification.
+3. Convex **loses the HTTP response** (network blip, timeout, restart).
+4. Convex treats the attempt as failed and retries.
+
+n8n will then process the event a second time. The write-back is safe —
+the operation is keyed and returns the stored result — but the *notification*
+would be sent twice unless the provider deduplicates it.
+
+**How to close that gap:** use a notification provider that accepts an
+idempotency key (Resend, Postmark and SES all do) and pass the event id
+through as that key. The event id is stable across attempts, so the provider
+treats the retry as the same message. This reference implementation uses a
+mock endpoint, so it has no such protection — the mock is idempotent only at
+the Convex boundary.
+
+### The mock channel, and what it does not prove
+
+`POST /api/automation/notify` is a mock. It logs the message and returns
+`{ ok: true, delivered: true, channel: "mock" }`. Nothing is sent to anyone.
+
+That means the reference setup proves the **delivery pipeline** — signing,
+the lease, the retries, the per-loan processing, the write-back, the replay
+protection — but it does **not** prove anything about a real provider:
+
+| What the mock does                    | What it does not prove                                        |
+| ------------------------------------- | ------------------------------------------------------------- |
+| Returns 200 and records the result    | That a provider accepted the message.                        |
+| Is keyed by the idempotency key       | That a provider would deduplicate on that key.               |
+| Fails fast when the payload is wrong  | That a provider's validation errors are surfaced correctly.  |
+| Sends nothing                         | That the message body is right, or that it reaches anyone.   |
+
+There is no provider-side window in the mock, because there is no provider.
+With a real one, the gap between "the provider accepted it" and "Convex
+recorded the result" is real, and a crash inside it means the retry sends
+again. Only the provider's own idempotency closes that gap. So the mock
+channel must not be read as evidence that delivery is exactly-once.
+
+**Recovering a failed delivery:** the failure is recorded as
+`<type>.delivery_failed`, with the attempt count in the detail. The lease is
+left `released`, so the event is still recoverable — re-running
+`delivery:deliverEvent` with the same event payload claims it and delivers.
+The event id is unchanged, so the operation stays deduplicated.
+
+In practice the recovery does not need a manual step: the last attempt
+schedules a backoff retry before it gives up, and that retry delivers once
+the webhook is reachable again. The manual path exists for the case where
+the backoff window has already passed.
+
+### Replay protection vs. operation idempotency
+
+These are two different things and are kept apart on purpose:
+
+- The **event id** identifies a *delivery attempt*. It is signed, and it is
+  consumed when the operation it carries completes.
+- The **idempotency key** identifies the *operation*. The effect and its
+  result are written in one transaction.
+
+The consequence:
+
+| Situation                                                      | Result                                                        |
+| -------------------------------------------------------------- | -------------------------------------------------------------- |
+| The same request is repeated after the operation completed        | The stored result is returned; the effect does not run again.  |
+| The same request is repeated after the operation **failed**       | The operation runs again — the previous attempt never committed. |
+| A captured request is replayed with a fresh timestamp           | Rejected: the signature covers the timestamp.                   |
+| A captured request is replayed verbatim inside the window      | The operation result short-circuits it; no second effect.      |
+
+### The signature, precisely
 
 ```
 <METHOD>\n<PATH>\n<TIMESTAMP>\n<EVENT-ID>\n<BODY>
@@ -425,31 +528,22 @@ The signature covers a canonical string built from the request:
 
 - **Method and path** mean a captured request cannot be replayed against a
   different endpoint.
-- **Timestamp** means the timestamp cannot be swapped for a fresh one while
-  keeping the old signature. It is also checked against a 5-minute window.
-- **Event id** ties the signature to one specific event, and the id is
-  **consumed on first use**: a second delivery of the same id is rejected
-  with `409`, so a captured request cannot be replayed even inside the
-  freshness window.
-- **Body** is canonicalised (sorted keys, no insignificant whitespace)
-  before hashing. The two sides serialise independently — n8n's HTTP Request
-  node re-encodes the body it is given — so the signature has to cover the
-  *meaning* of the body rather than its literal bytes.
+- **Timestamp** means it cannot be swapped for a fresh one while keeping the
+  old signature. It is also checked against a 5-minute window.
+- **Event id** ties the signature to one specific event.
+- **Body** is canonicalised (sorted keys) before hashing, because the two
+  sides serialise independently — n8n's HTTP Request node re-encodes the body
+  it is given, so the signature has to cover the *meaning* of the body
+  rather than its literal bytes.
+
+Each delivery attempt uses a **fresh** signature timestamp, so a retry after a
+long outage is not rejected as stale. The logical event id is unchanged, so
+the operation stays deduplicated across attempts.
+
+The loan detail page shows the result as *"Reminder sent 2 days ago"*.
 
 The plain bearer token is no longer accepted on these endpoints: it carried no
 freshness information and was a weaker path in.
-
-### Delivering exactly once
-
-Convex **claims** an event before it sends it. A claim is a row keyed by the
-event id; the first caller wins and the event is sent, any later caller finds
-the claim and stops. This closes the window where "send" followed by "record"
-would deliver twice if the process died between the two steps.
-
-A failed delivery is **retried with exponential backoff** (3 attempts, 5 s
-then 10 s) rather than abandoned, and the final failure is recorded as an
-activity row. The missing-webhook case is recorded too — a silent no-op is
-the hardest kind of failure to notice.
 
 ---
 
@@ -506,7 +600,7 @@ server-side, after n8n has done its work.
 ## Testing
 
 ```bash
-npm test          # 74 unit + integration tests
+npm test          # unit + integration tests
 npm run typecheck
 npm run lint
 ```
@@ -517,13 +611,45 @@ npm run lint
 | `tests/dates.test.ts`              | Timezone-aware day boundaries, the inclusive return day, DST handling. |
 | `tests/signing.test.ts`            | Canonical JSON, HMAC determinism, constant-time comparison, timestamp freshness. |
 | `tests/signedRequest.test.ts`      | The request-signing scheme: method, path, timestamp and event id are all covered. |
-| `tests/convex.integration.test.ts` | Tool ownership, the request lifecycle, role checks, admin permissions, the public payload shape. |
+| `tests/convex.integration.test.ts` | Tool ownership, the request lifecycle, role checks, admin permissions, the public payload shape, overlapping bookings. |
 | `tests/automation.test.ts`         | Activity write-back, idempotent replay, invalid ids, `null` tolerance. |
-| `tests/replay.test.ts`             | Event-id consumption, delivery claims, pruning. |
+| `tests/replay.test.ts`             | The delivery lease: terminal `delivered`, expired leases, lease ownership. |
+| `tests/operationResults.test.ts`   | The effect and its result are written together; a repeat replays the result. |
 
 The integration tests use [`convex-test`](https://www.npmjs.com/package/convex-test),
 which runs the real Convex functions against an in-memory backend — no
 deployment required.
+
+### Checking the workflows against a live stack
+
+The unit tests cannot tell you that the *imported* workflows work. These
+scripts check the running system:
+
+```bash
+# Rebuild the workflows from the committed base and reset n8n
+./scripts/build-n8n-workflows.sh
+./scripts/reset-n8n.sh
+
+# The security and idempotency behaviour of the HTTP endpoints
+node scripts/validate-integration.mjs
+
+# The delivery retry path (points the webhook at a dead port itself)
+node scripts/validate-delivery-retry.mjs
+
+# A signed request from a terminal
+node scripts/signed-request.mjs /api/automation/overdue-loans '{}'
+```
+
+`validate-integration.mjs` covers: an invalid signature, a signature made
+with the wrong secret, a stale timestamp, a timestamp in the future, a
+signature moved to another path, an oversized body, and a repeated request.
+
+`validate-delivery-retry.mjs` covers: a delivery that fails while the webhook
+is down, the lease being released, a later attempt being accepted, the event
+never being marked delivered without a successful send, and the recovery —
+the same event delivering once the webhook is back. The script points the
+webhook at a dead port for the duration and restores it afterwards, so it is
+safe to run against a working stack.
 
 ### Manual checks
 
@@ -536,23 +662,29 @@ deployment required.
 | Either party can close a loan                              | The lender marks the loan returned ⇒ accepted.                  |
 | A loaned tool cannot be made available                     | Set its status to `available` ⇒ `follows its loan`.              |
 | A tool with an open request cannot be deleted              | Delete it ⇒ `open requests`.                                    |
+| Overlapping requests are refused                           | Request the same tool for the same days ⇒ `already booked`.     |
 | Non-overlapping requests are allowed                       | Request the same tool for a different week ⇒ accepted.          |
 | Non-admin cannot list all loans                            | Call `api.loans.listAllLoans` ⇒ `This action requires an administrator`. |
-| Invalid signature is rejected                              | POST to the n8n webhook with a wrong digest ⇒ HTTP 500, nothing recorded. |
+| Invalid signature is rejected                              | POST to the n8n webhook with a wrong digest ⇒ rejected.        |
 | A stale timestamp is rejected                              | Replay a captured request with an old timestamp ⇒ rejected.     |
-| Replaying an event does not duplicate                      | Send the same signed event twice ⇒ one activity row, one notification. |
+| Replaying a completed operation does not duplicate          | Send the same signed request twice ⇒ one activity row.          |
+| A lost response is recoverable                             | Repeat the request ⇒ the stored result comes back.             |
 | A loan due today is not overdue                            | The reminder workflow does not pick it up until tomorrow.        |
+| Two overdue loans get two reminders                        | Run the workflow with two loans ⇒ two notifications, two activity rows, each with its own loan id. |
+| A failed delivery is retried                               | Point the webhook at a dead port ⇒ the lease is released and a later attempt is accepted. |
 
 ### End-to-end check
 
 The workflows are exercised against the real Convex deployment:
 
 ```bash
-# 1. Reset n8n and import the workflows
+# 1. Rebuild and import the workflows
+./scripts/build-n8n-workflows.sh
 ./scripts/reset-n8n.sh
 
-# 2. Create a request (as a signed-in user)
-#    — the Convex action signs the event and delivers it to n8n
+# 2. Check the HTTP endpoints
+node scripts/validate-integration.mjs
+node scripts/validate-delivery-retry.mjs
 
 # 3. Check the outcome
 npx convex run --inline-query \
@@ -561,7 +693,12 @@ npx convex run --inline-query \
 
 `scripts/reset-n8n.sh` wipes the local n8n instance (credentials and
 execution history included) and re-imports the workflows, because
-`n8n import:workflow` creates a *new* workflow rather than replacing one.
+`n8n import:workflow` creates a *new* workflow rather than replacing one. It
+also recreates the owner account, which the volume wipe removes.
+
+The workflows are **generated**, not hand-edited: `scripts/build-n8n-workflows.sh`
+starts from the committed base, applies the patches in order, and verifies that
+the generated JavaScript parses.
 
 ---
 
@@ -645,20 +782,26 @@ deployment. Before going live, address at least the following.
   with exponential backoff by the Convex action, but the retries do not
   survive a Convex restart. A durable queue is still the right answer for
   production (see above).
+- **Delivery is not exactly-once.** The lease stops two Convex attempts from
+  delivering at the same time, but it cannot stop n8n from processing a
+  webhook whose response Convex never saw. The write-back is safe; the
+  *notification* is only safe if the provider deduplicates on the event id.
+  See [What is not guaranteed](#what-is-not-guaranteed).
 - **The mock notification endpoint sends no email.** It logs the message and
-  returns `{ delivered: true }`. Swap in a real provider.
-- **The notification is not atomic with its record.** The delivery is claimed
-  before it is sent, so a retry cannot double-send. But if the process dies
-  between the send and the write-back, the activity row is missing while the
-  notification went out. With a real provider that supports idempotency keys,
-  pass the same key through and the provider closes the gap.
+  returns `{ delivered: true }`. It is idempotent at the Convex boundary
+  only. Swap in a real provider that accepts an idempotency key.
+- **The mock endpoint has no provider-side window.** With a real provider
+  there is a gap between "the provider accepted the message" and "Convex
+  recorded the result". A crash in that gap means the retry sends again.
+  Only the provider's idempotency closes it.
 - **There is no pagination.** `listTools`, `listAllTools`, `listAllLoans` and
   the request lists read every matching document. Fine for a community-sized
   dataset; add pagination before it grows.
 - **`automationActivity` grows without bound.** It is bounded *per loan*, not
   overall. Add a retention job.
-- **`seenEventIds` and `deliveryClaims` also grow.** Rows are pruned once
-  their freshness window passes, but `deliveryClaims` has no pruning yet.
+- **`operationResults`, `seenEventIds` and `deliveryClaims` also grow.**
+  `operationResults` and `seenEventIds` are pruned once their window passes;
+  `deliveryClaims` has no pruning yet.
 - **The category filter on the landing page runs client-side** over the
   already-fetched public list. That is deliberate: it keeps the request count
   low and guarantees the filter cannot leak fields the public query does not
@@ -668,16 +811,18 @@ deployment. Before going live, address at least the following.
   product currently treats a trusted lender differently.
 - **The local dev seeder is gated by an environment variable.** It is safe by
   default, but do not set `ALLOW_DEV_SEEDING` in production.
-- **`splitInBatches` output ordering is easy to get wrong.** In the overdue
-  workflow the loop is output index 1 and "done" is index 0. Changing it
-  silently produces a workflow that runs but does nothing.
+- **The generated workflows depend on n8n internals.** The Code nodes rely on
+  `this.helpers.httpRequest`, `$json` and the per-item execution mode. A
+  change in n8n's sandbox could break them silently, so
+  `scripts/build-n8n-workflows.sh` verifies that the generated code parses
+  and the validation scripts check the behaviour end to end.
 - **Clerk's Convex integration has two modes.** The modern one relies on the
   session token carrying `aud: "convex"`; the legacy one uses a JWT template
   named `convex`. `ConvexProviderWithClerk` picks the right one
   automatically. See `convex/auth.config.ts`.
-- **Overlapping requests are rejected, not queued.** Two requests for the same
-  tool whose date ranges overlap cannot both exist. If reservations are
-  expected rather than first-come-first-served, that rule needs to change.
+- **Overlapping bookings are rejected, not queued.** Two requests for the
+  same tool whose date ranges overlap cannot both exist. A queue of requests
+  per date range would be a product change, not a bug fix.
 
 ---
 
@@ -692,7 +837,11 @@ convex/
   tools.ts               listings, public listing, ownership rules
   requests.ts            the request state machine
   loans.ts               loans, returns, activity trail
-  automation.ts          event delivery, delivery claims, activity write-back
+  automation.ts          activity write-back and the overdue query
+  delivery.ts            the delivery action: lease, sign, send, retry
+  deliveryRetry.ts       schedules the next attempt (breaks the type cycle)
+  deliveryClaims.ts      the delivery lease: claim, complete, state
+  operationResults.ts    the effect and its result, written together
   seenEventIds.ts        replay protection for inbound requests
   devSeed.ts             local-only seeding helpers (guarded)
   http.ts                HTTP endpoints for n8n
@@ -710,13 +859,18 @@ n8n/workflows/
   request-notifications.json
   overdue-reminders.json
 scripts/
+  build-n8n-workflows.sh      regenerate the workflows from the committed base
   reset-n8n.sh                wipe and re-import the local n8n instance
+  n8n-setup-owner.mjs         recreate the n8n owner account
   patch-n8n-workflows.mjs     the request-signature verification node
   sign-n8n-requests.mjs       sign the outgoing n8n -> Convex requests
   fix-n8n-json-body.mjs       send objects, not stringified JSON
   fix-n8n-notification-fields.mjs  carry request/loan ids through
   fix-n8n-reminder-key.mjs    use Convex's idempotency key
   n8n-dev-api-key.mjs         create a local n8n API key
+  validate-integration.mjs    the HTTP endpoints: security and idempotency
+  validate-delivery-retry.mjs the delivery retry path
+  signed-request.mjs          send a signed request from a terminal
   seed-local-data.mjs         sample data for local development
 docker-compose.yml      n8n
 tests/                   unit and integration tests
@@ -724,14 +878,13 @@ tests/                   unit and integration tests
 
 The `n8n/workflows/*.json` files are **generated** by the scripts in
 `scripts/`. They are committed so the workflows can be imported without
-running anything, but the scripts are the source of truth: run them in order
-after changing the signing scheme.
+running anything, but the scripts are the source of truth. Regenerate them
+after changing the signing scheme:
 
 ```bash
-git checkout n8n/workflows/
-node scripts/fix-n8n-json-body.mjs
-node scripts/fix-n8n-notification-fields.mjs
-node scripts/fix-n8n-reminder-key.mjs
-node scripts/patch-n8n-workflows.mjs
-node scripts/sign-n8n-requests.mjs
+./scripts/build-n8n-workflows.sh
+```
+
+The build starts from the committed base, applies the patches in order, and
+verifies that the generated JavaScript parses.
 ```

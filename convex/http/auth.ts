@@ -43,15 +43,18 @@ export function safeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-export type AuthFailure = { ok: false; status: number; error: string };
-export type AuthSuccess = { ok: true };
-
 /**
- * The subset of the HTTP action context this module needs.
+ * The outcome of authenticating a request.
  *
- * HTTP actions have no direct database access, so the event-id bookkeeping
- * runs through `runMutation`.
+ * On success the caller gets the event id, which identifies this delivery
+ * attempt. Whether the attempt may proceed is decided by the *operation*
+ * layer, not here: the event id is consumed once the operation has been
+ * recorded, so a caller can repeat a request whose operation already
+ * completed.
  */
+export type AuthFailure = { ok: false; status: number; error: string };
+export type AuthSuccess = { ok: true; eventId: string };
+
 /**
  * The subset of the HTTP action context this module needs.
  *
@@ -68,15 +71,6 @@ export type AuthContext = {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
   ) => Promise<any>;
 };
-
-export type ConsumeEventId = (args: {
-  eventId: string;
-  expiresAt: number;
-}) => Promise<{ seen: boolean } | undefined>;
-
-export type PruneEventIds = (args: {
-  now?: number;
-}) => Promise<{ pruned: number } | undefined>;
 
 /**
  * The request path, normalised to the form the caller signs.
@@ -102,14 +96,22 @@ export function signedPath(request: Request): string {
  *
  * Never throws: it returns a discriminated result so route handlers can
  * respond consistently.
+ *
+ * The event id is **not** consumed here. It identifies this delivery attempt,
+ * and whether the attempt may proceed depends on the operation it carries:
+ *
+ *  - the operation already completed ⇒ the caller gets the stored result
+ *    back (see `operationResults`);
+ *  - the operation has not completed ⇒ the attempt proceeds, and the event
+ *    id is consumed afterwards.
+ *
+ * Consuming the id during authentication would mean a request that failed
+ * *after* authentication could never be retried.
  */
 export async function authenticateN8n(
-  ctx: AuthContext,
   request: Request,
   body: string,
   secret: string,
-  consumeEventId: ConsumeEventId,
-  pruneEventIds: PruneEventIds,
   now: number = Date.now(),
 ): Promise<AuthSuccess | AuthFailure> {
   if (!secret) {
@@ -157,19 +159,7 @@ export async function authenticateN8n(
     return { ok: false, status: 401, error: "Invalid signature." };
   }
 
-  // The signature is valid. Now reject a replay of the same event.
-  const seen = await consumeEventId({
-    eventId: eventIdHeader,
-    expiresAt: timestamp + MAX_SIGNATURE_AGE_MS,
-  });
-  if (seen?.seen === true) {
-    return { ok: false, status: 409, error: "Event already processed." };
-  }
-
-  // Opportunistic cleanup keeps the table bounded.
-  await pruneEventIds({ now });
-
-  return { ok: true };
+  return { ok: true, eventId: eventIdHeader };
 }
 
 /** Guard against oversized request bodies. */

@@ -174,6 +174,73 @@ export const seedRequestForTool = internalMutation({
   },
 });
 
+/**
+ * Seed several overdue loans.
+ *
+ * The reminder workflow has to send one reminder per loan, so the local
+ * dataset needs more than one to show that each loan keeps its own data
+ * through the workflow.
+ */
+export const seedOverdueLoans = internalMutation({
+  args: {
+    count: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    if (env.ALLOW_DEV_SEEDING !== "true") {
+      throw new Error(
+        "Dev seeding is disabled. Set ALLOW_DEV_SEEDING=true on the deployment to enable it.",
+      );
+    }
+
+    const count = args.count ?? 3;
+    const lender = await upsertUser(ctx, "dev_lender", "Dev Lender");
+    const borrower = await upsertUser(ctx, "dev_borrower", "Dev Borrower");
+    const now = Date.now();
+    const day = 24 * 60 * 60 * 1000;
+
+    const loanIds = [];
+    for (let index = 0; index < count; index++) {
+      const toolId = await ctx.db.insert("tools", {
+        ownerId: lender,
+        name: `Dev Tool ${index + 1}`,
+        category: index % 2 === 0 ? "power-tools" : "garden",
+        condition: "good",
+        description: "A seeded tool used to exercise the reminder workflow.",
+        status: "lent",
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      const requestId = await ctx.db.insert("borrowRequests", {
+        toolId,
+        borrowerId: borrower,
+        lenderId: lender,
+        startDate: now - (10 + index) * day,
+        endDate: now - (2 + index) * day,
+        status: "approved",
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      const loanId = await ctx.db.insert("loans", {
+        toolId,
+        requestId,
+        lenderId: lender,
+        borrowerId: borrower,
+        startDate: now - (10 + index) * day,
+        dueDate: now - (2 + index) * day,
+        status: "active",
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      loanIds.push(loanId);
+    }
+
+    return { loanIds };
+  },
+});
+
 /** Create (or reuse) a development user. */
 async function upsertUser(
   ctx: MutationCtx,

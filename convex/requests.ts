@@ -140,11 +140,6 @@ export const createRequest = mutation({
       "own_tool",
       "You cannot borrow your own tool.",
     );
-    assertRule(
-      (tool.status ?? "available") === "available",
-      "tool_unavailable",
-      "This tool is not available right now.",
-    );
 
     const range = validateDateRange(args.startDate, args.endDate, {
       timeZone: loanTimezone(),
@@ -153,13 +148,22 @@ export const createRequest = mutation({
       throw new RuleError("invalid_dates", dateErrorMessage(range.reason));
     }
 
-    // A tool can have several requests as long as their date ranges do not
+    // A tool can be booked for several date ranges, as long as they do not
     // overlap. Two requests for the same weekend conflict; a request for
     // next month does not.
+    //
+    // Both existing bookings (loans) and open requests (pending or
+    // approved) block the range.
     //
     // `startDate`/`endDate` are the start of the first day and the end of the
     // last day, so two adjacent ranges (one ending the 12th, the next
     // starting the 13th) do not overlap.
+    const openLoans = await ctx.db
+      .query("loans")
+      .withIndex("by_tool", (q) => q.eq("toolId", args.toolId))
+      .filter((q) => q.eq(q.field("status"), "active"))
+      .collect();
+
     const openRequests = await ctx.db
       .query("borrowRequests")
       .withIndex("by_tool", (q) => q.eq("toolId", args.toolId))
@@ -171,12 +175,23 @@ export const createRequest = mutation({
       )
       .collect();
 
-    const conflicting = openRequests.find(
-      (existing) =>
-        existing.startDate <= range.endDate && existing.endDate >= range.startDate,
+    const overlaps = (start: number, end: number) =>
+      start <= range.endDate && end >= range.startDate;
+
+    const conflictingLoan = openLoans.find((loan) =>
+      overlaps(loan.startDate, loan.dueDate),
     );
     assertRule(
-      conflicting === undefined,
+      conflictingLoan === undefined,
+      "request_conflict",
+      "This tool is already booked for those dates.",
+    );
+
+    const conflictingRequest = openRequests.find((existing) =>
+      overlaps(existing.startDate, existing.endDate),
+    );
+    assertRule(
+      conflictingRequest === undefined,
       "request_conflict",
       "This tool already has a request for those dates.",
     );
@@ -238,10 +253,27 @@ export const approveRequest = mutation({
     if (tool === null) {
       throw new RuleError("not_found", "Tool not found.");
     }
+
+    // Approving is a reservation of the tool for a date range. Another
+    // loan may already exist for a *different* range — that is a legitimate
+    // future booking — but not for an overlapping one.
+    //
+    // The check and the insert happen in the same transaction, so two
+    // approvals racing on the same dates cannot both succeed.
+    const overlapping = await ctx.db
+      .query("loans")
+      .withIndex("by_tool", (q) => q.eq("toolId", request.toolId))
+      .filter((q) => q.eq(q.field("status"), "active"))
+      .filter(
+        (q) =>
+          q.lte(q.field("startDate"), request.endDate) &&
+          q.gte(q.field("dueDate"), request.startDate),
+      )
+      .first();
     assertRule(
-      (tool.status ?? "available") === "available",
-      "tool_unavailable",
-      "This tool is no longer available.",
+      overlapping === null,
+      "request_conflict",
+      "This tool is already booked for those dates.",
     );
 
     const now = Date.now();

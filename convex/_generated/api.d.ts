@@ -9,6 +9,9 @@
  */
 
 import type * as automation from "../automation.js";
+import type * as delivery from "../delivery.js";
+import type * as deliveryClaims from "../deliveryClaims.js";
+import type * as deliveryRetry from "../deliveryRetry.js";
 import type * as devSeed from "../devSeed.js";
 import type * as http from "../http.js";
 import type * as http_auth from "../http/auth.js";
@@ -21,6 +24,7 @@ import type * as lib_signing from "../lib/signing.js";
 import type * as lib_timezone from "../lib/timezone.js";
 import type * as lib_toolNames from "../lib/toolNames.js";
 import type * as loans from "../loans.js";
+import type * as operationResults from "../operationResults.js";
 import type * as requests from "../requests.js";
 import type * as seenEventIds from "../seenEventIds.js";
 import type * as tools from "../tools.js";
@@ -34,6 +38,9 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   automation: typeof automation;
+  delivery: typeof delivery;
+  deliveryClaims: typeof deliveryClaims;
+  deliveryRetry: typeof deliveryRetry;
   devSeed: typeof devSeed;
   http: typeof http;
   "http/auth": typeof http_auth;
@@ -46,6 +53,7 @@ declare const fullApi: ApiFromModules<{
   "lib/timezone": typeof lib_timezone;
   "lib/toolNames": typeof lib_toolNames;
   loans: typeof loans;
+  operationResults: typeof operationResults;
   requests: typeof requests;
   seenEventIds: typeof seenEventIds;
   tools: typeof tools;

@@ -47,3 +47,7 @@ const db = new DatabaseSync('/home/node/.n8n/database.sqlite');
 console.log('workflows:', db.prepare('select count(*) c from workflow_entity').get().c);
 console.log('webhooks:', JSON.stringify(db.prepare('select webhookPath, method, workflowId from webhook_entity').all()));
 "
+
+# The volume wipe also removes the owner account.
+echo "==> creating the owner account"
+node "$(dirname "$0")/n8n-setup-owner.mjs"
