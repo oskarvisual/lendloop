@@ -59,6 +59,41 @@ if (!target) {
   process.exit(2);
 }
 
+/**
+ * Read `.env.local`, so the script works without the caller exporting
+ * anything. The file is the same one the app and n8n use.
+ */
+function loadEnvFile() {
+  const path = new URL("../.env.local", import.meta.url).pathname;
+  if (!fs.existsSync(path)) {
+    return;
+  }
+  for (const line of fs.readFileSync(path, "utf8").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      continue;
+    }
+    const eq = trimmed.indexOf("=");
+    if (eq === -1) {
+      continue;
+    }
+    const key = trimmed.slice(0, eq).trim();
+    let value = trimmed.slice(eq + 1).trim();
+    // Strip the surrounding quotes, if there are any.
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (process.env[key] === undefined) {
+      process.env[key] = value;
+    }
+  }
+}
+
+loadEnvFile();
+
 /** The admin key: the environment, or the file the setup script wrote. */
 function adminKey() {
   if (process.env.CONVEX_SELF_HOSTED_ADMIN_KEY) {
@@ -113,12 +148,71 @@ const match = users.find(
 );
 
 /**
+ * Look the target up in Clerk when it is not in Convex.
+ *
+ * Clerk owns the identities, so it is the source of truth for "which Clerk
+ * user has this email". Convex only has a row for a user who has done
+ * something in the app, so a brand-new account is not there yet.
+ */
+async function clerkUserByEmail(email) {
+  const secret = process.env.CLERK_SECRET_KEY;
+  if (!secret) {
+    return null;
+  }
+  try {
+    const response = await fetch(
+      "https://api.clerk.com/v1/users?email_address=" +
+        encodeURIComponent(email),
+      { headers: { Authorization: `Bearer ${secret}` } },
+    );
+    if (!response.ok) {
+      return null;
+    }
+    const body = await response.json();
+    const list = Array.isArray(body) ? body : body.data ?? [];
+    return list[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * A Clerk user id looks like `user_2abcDEF...`. The `sub` claim of the
  * session token is the same value, and it is what Convex stores.
  */
 const looksLikeClerkId = /^user_[A-Za-z0-9]+$/.test(target.trim());
 
+
+let clerkId = match?.clerkId ?? target.trim();
+let email = match?.email;
+let name = match?.name;
+
+let clerkUser = null;
 if (!match && !looksLikeClerkId) {
+  // Not in Convex: try Clerk, which owns the identities.
+  clerkUser = await clerkUserByEmail(target.trim());
+  if (clerkUser) {
+    clerkId = clerkUser.id;
+    email = clerkUser.email_addresses?.[0]?.email_address ?? email;
+    name =
+      clerkUser.first_name || clerkUser.last_name
+        ? [clerkUser.first_name, clerkUser.last_name].filter(Boolean).join(" ")
+        : (name ?? undefined);
+    console.log(`Found ${clerkId} in Clerk.`);
+  }
+}
+
+// The role lives on the Convex row, so that is where it is read from —
+// including when the user was found through Clerk.
+const resolvedClerkId = match?.clerkId ?? clerkUser?.id;
+const resolvedRow = users.find((user) => user.clerkId === resolvedClerkId);
+
+if (resolvedRow?.role === "admin") {
+  console.log(`${resolvedClerkId} is already an administrator.`);
+  process.exit(0);
+}
+
+if (!match && !clerkUser) {
   console.error(`error: no user matches "${target}".`);
   console.error("");
   console.error("The users in this deployment:");
@@ -135,21 +229,20 @@ if (!match && !looksLikeClerkId) {
   process.exit(1);
 }
 
-if (match?.role === "admin") {
-  console.log(`${match.clerkId} is already an administrator.`);
-  process.exit(0);
+// Convex's `v.optional(v.string())` rejects an explicit `null`, so the
+// fields that are not known are left out rather than sent as null.
+const args = { clerkId };
+if (name) {
+  args.name = name;
 }
-
-const clerkId = match?.clerkId ?? target.trim();
+if (email) {
+  args.email = email;
+}
 
 const result = convex([
   "run",
   "users:bootstrapAdmin",
-  JSON.stringify({
-    clerkId,
-    name: match?.name,
-    email: match?.email,
-  }),
+  JSON.stringify(args),
 ]);
 
 console.log(
