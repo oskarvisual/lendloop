@@ -281,7 +281,7 @@
       ],
       "parameters": {
         "respondWith": "json",
-        "responseBody": "={{ { ok: false, eventId: $json.eventId ?? $('Build notification').first().json.eventId ?? null, error: $json.error?.message ?? $json.message ?? $('Notify user').first().error?.message ?? 'notification failed' } }}",
+        "responseBody": "={{ { ok: false, eventId: $json.eventId ?? $('Build notification').first().json.eventId ?? null, error: $json.error?.message ?? $('Notify user').first().error?.message ?? 'the notification could not be delivered' } }}",
         "options": {
           "responseCode": 502
         }
