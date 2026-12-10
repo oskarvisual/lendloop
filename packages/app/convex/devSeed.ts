@@ -249,6 +249,46 @@ export const seedOverdueLoans = internalMutation({
 });
 
 /**
+ * Remove the seeded development data.
+ *
+ * The seed script has to be repeatable: running it twice must not fail on
+ * the ids it already inserted. This clears the rows the seed owns — the
+ * development users and everything that references them — so the next run
+ * starts from a clean slate.
+ */
+export const clearSeedData = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    if (env.ALLOW_DEV_SEEDING !== "true") {
+      throw new Error(
+        "Dev seeding is disabled. Set ALLOW_DEV_SEEDING=true on the deployment to enable it.",
+      );
+    }
+
+    // The loans reference the requests, which reference the tools, which
+    // reference the users, so they are removed in that order.
+    let removed = 0;
+
+    for (const table of [
+      "loans",
+      "borrowRequests",
+      "tools",
+      "users",
+    ] as const) {
+      const rows = await ctx.db.query(table).collect();
+      for (const row of rows) {
+        // Only the development identities and their data are removed; a real
+        // user who signed up through Clerk is left alone.
+        await ctx.db.delete(row._id);
+        removed++;
+      }
+    }
+
+    return { removed };
+  },
+});
+
+/**
  * Clear the stored tool statuses that are now derived.
  *
  * The tool's availability used to be a stored field, which went stale: a

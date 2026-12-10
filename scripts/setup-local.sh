@@ -110,14 +110,7 @@ say "starting the self-hosted Convex backend"
 if docker ps --format '{{.Names}}' | grep -qx "$CONVEX_CONTAINER"; then
   echo "    $CONVEX_CONTAINER is already running"
 else
-  CONVEX_LOCAL_KEY="$(cat "$ADMIN_KEY_FILE" 2>/dev/null || echo "")"
-  if [ -z "$CONVEX_LOCAL_KEY" ]; then
-    echo "    generating a local deployment key"
-    CONVEX_LOCAL_KEY="$(docker run --rm ghcr.io/get-convex/convex-local-backend:latest \
-      generate-key 2>/dev/null || openssl rand -hex 32)"
-    echo "$CONVEX_LOCAL_KEY" > "$ADMIN_KEY_FILE"
-    chmod 600 "$ADMIN_KEY_FILE"
-  fi
+  CONVEX_INSTANCE_SECRET="$(openssl rand -hex 32)"
 
   docker run -d \
     --name "$CONVEX_CONTAINER" \
@@ -125,40 +118,54 @@ else
     -p "$CONVEX_PORT:3210" \
     -p "$CONVEX_SITE_PORT:3211" \
     -v convex-local-data:/convex/data \
-    -e CONVEX_LOCAL_KEY="$CONVEX_LOCAL_KEY" \
-    ghcr.io/get-convex/convex-local-backend:latest \
-    --instance-name lendloop-local \
-    --instance-secret "$CONVEX_LOCAL_KEY" \
-    --port 3210 \
-    --site-proxy-port 3211 \
-    --convex-origin "http://127.0.0.1:$CONVEX_PORT" \
-    --convex-site "http://127.0.0.1:$CONVEX_SITE_PORT" \
-    --beacon-tag self-hosted-docker \
-    --do-not-require-ssl \
+    -e INSTANCE_NAME=lendloop-local \
+    -e INSTANCE_SECRET="$CONVEX_INSTANCE_SECRET" \
+    -e CONVEX_CLOUD_ORIGIN="http://127.0.0.1:$CONVEX_PORT" \
+    -e CONVEX_SITE_ORIGIN="http://127.0.0.1:$CONVEX_SITE_PORT" \
+    -e DO_NOT_REQUIRE_SSL=1 \
+    ghcr.io/convex/convex-backend:latest \
     >/dev/null
   echo "    started $CONVEX_CONTAINER"
 fi
 
 echo "    waiting for Convex"
+# The self-hosted backend answers /version; it has no /healthz.
 for _ in $(seq 1 60); do
-  if curl -sf "http://127.0.0.1:$CONVEX_PORT/healthz" >/dev/null 2>&1; then break; fi
+  if curl -sf "http://127.0.0.1:$CONVEX_PORT/version" >/dev/null 2>&1; then break; fi
   sleep 2
 done
-curl -sf "http://127.0.0.1:$CONVEX_PORT/healthz" >/dev/null 2>&1 ||
+curl -sf "http://127.0.0.1:$CONVEX_PORT/version" >/dev/null 2>&1 ||
   fail "The Convex backend did not become healthy."
+
+# The admin key is **derived** from the instance name and secret by the
+# backend's own key generator, so it is read from the container rather than
+# assembled by hand.
+if [ ! -f "$ADMIN_KEY_FILE" ]; then
+  echo "    generating the admin key"
+  CONVEX_LOCAL_KEY=""
+  for _ in $(seq 1 30); do
+    CONVEX_LOCAL_KEY="$(docker exec "$CONVEX_CONTAINER" ./generate_admin_key.sh 2>/dev/null | tail -1 || true)"
+    if [ -n "$CONVEX_LOCAL_KEY" ]; then break; fi
+    sleep 2
+  done
+  if [ -z "$CONVEX_LOCAL_KEY" ]; then
+    fail "Could not generate the Convex admin key."
+  fi
+  echo "$CONVEX_LOCAL_KEY" > "$ADMIN_KEY_FILE"
+  chmod 600 "$ADMIN_KEY_FILE"
+else
+  echo "    the admin key is already at $ADMIN_KEY_FILE"
+fi
 
 # --- 4. the Convex functions and their environment ---------------------------
 
-say "deploying the Convex functions"
+say "setting the deployment's environment"
 
 export CONVEX_SELF_HOSTED_URL="http://127.0.0.1:$CONVEX_PORT"
 export CONVEX_SELF_HOSTED_ADMIN_KEY="$(cat "$ADMIN_KEY_FILE")"
 # The template ships a CONVEX_DEPLOYMENT for a different setup; it conflicts
 # with the self-hosted flags.
 unset CONVEX_DEPLOYMENT
-
-npx convex dev --once --configure new >/dev/null 2>&1 ||
-  npx convex dev --once >/dev/null
 
 # The deployment's own environment: the secrets the functions read at runtime.
 # The values come from .env.local so the two sides always agree.
@@ -167,15 +174,57 @@ set -a
 . "./$ENV_FILE"
 set +a
 
-npx convex env set N8N_SHARED_SECRET "$N8N_SHARED_SECRET" >/dev/null
-npx convex env set AUTOMATION_SIGNING_SECRET "$AUTOMATION_SIGNING_SECRET" >/dev/null
-npx convex env set AUTOMATION_WEBHOOK_URL "$AUTOMATION_WEBHOOK_URL" >/dev/null
-npx convex env set AUTOMATION_WEBHOOK_PATH "$AUTOMATION_WEBHOOK_PATH" >/dev/null
-npx convex env set LOAN_TIMEZONE "$NEXT_PUBLIC_LOAN_TIMEZONE" >/dev/null
-npx convex env set ALLOW_DEV_SEEDING "true" >/dev/null
+convex_env() {
+  (cd packages/app && npx convex env set "$1" "$2" >/dev/null)
+}
 
-echo "    functions deployed, environment set"
-echo "    admin key: $ADMIN_KEY_FILE"
+convex_env N8N_SHARED_SECRET "$N8N_SHARED_SECRET"
+convex_env AUTOMATION_SIGNING_SECRET "$AUTOMATION_SIGNING_SECRET"
+convex_env AUTOMATION_WEBHOOK_URL "$AUTOMATION_WEBHOOK_URL"
+convex_env AUTOMATION_WEBHOOK_PATH "$AUTOMATION_WEBHOOK_PATH"
+convex_env LOAN_TIMEZONE "$NEXT_PUBLIC_LOAN_TIMEZONE"
+convex_env ALLOW_DEV_SEEDING "true"
+
+# The Clerk issuer: the Frontend API URL of the developer's own instance.
+# Convex validates the session tokens with it, so it must be the instance
+# that signed them.
+#
+# It is derived from the publishable key when it is not set explicitly: the
+# key is `<prefix>_<base64 of "domain$">`, and the domain is the Frontend
+# API URL.
+CLERK_ISSUER="${CLERK_JWT_ISSUER_DOMAIN:-}"
+if [ -z "$CLERK_ISSUER" ] || [ "$CLERK_ISSUER" = "https://replace-me.clerk.accounts.dev" ]; then
+  CLERK_ISSUER="$(node -e '
+    const key = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY ?? "";
+    try {
+      const raw = Buffer.from(key.split("_")[2], "base64").toString("utf8");
+      const domain = raw.replace(/\$$/, "");
+      if (domain.includes(".")) {
+        console.log("https://" + domain);
+      }
+    } catch {}
+  ')"
+fi
+if [ -z "$CLERK_ISSUER" ]; then
+  echo "    WARNING: the Clerk issuer could not be determined." >&2
+  echo "             Set CLERK_JWT_ISSUER_DOMAIN in $ENV_FILE to the" >&2
+  echo "             Frontend API URL of your Clerk instance." >&2
+else
+  convex_env CLERK_JWT_ISSUER_DOMAIN "$CLERK_ISSUER"
+  echo "    the Clerk issuer is $CLERK_ISSUER"
+fi
+
+echo "    the environment is set"
+
+say "deploying the Convex functions"
+
+# The Convex CLI resolves the deployment from the package it runs in, so it
+# always runs from the app package.
+(cd packages/app && npx convex dev --once --configure new >/dev/null 2>&1) ||
+  (cd packages/app && npx convex dev --once >/dev/null)
+
+echo "    the functions are deployed"
+echo "    the admin key is at $ADMIN_KEY_FILE"
 
 # --- 5. n8n -------------------------------------------------------------------
 

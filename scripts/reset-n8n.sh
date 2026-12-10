@@ -11,8 +11,14 @@
 set -euo pipefail
 
 CONTAINER="${N8N_CONTAINER:-lendloop-n8n}"
-COMPOSE_FILE="${COMPOSE_FILE:-packages/n8n/docker-compose.yml}"
-ENV_FILE="${ENV_FILE:-.env.local}"
+COMPOSE_FILE="${COMPOSE_FILE:-}"
+# The environment file lives at the repository root. It has to be an
+# absolute path, because the compose file resolves `env_file` relative to
+# its own directory, which is the n8n package — and this script may be run
+# from anywhere.
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ENV_FILE="${ENV_FILE:-$REPO_ROOT/.env.local}"
+COMPOSE_FILE="${COMPOSE_FILE:-$REPO_ROOT/packages/n8n/docker-compose.yml}"
 
 # The compose file lives in the n8n package; the environment file lives at
 # the repository root, next to the app's.
