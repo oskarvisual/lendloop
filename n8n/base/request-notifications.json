@@ -89,7 +89,7 @@
       "retryOnFail": true,
       "maxTries": 3,
       "waitBetweenTries": 2000,
-      "onError": "continueRegularExecution",
+      "onError": "continueErrorOutput",
       "parameters": {
         "method": "POST",
         "url": "={{ $json.signedUrl }}",
