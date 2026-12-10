@@ -290,6 +290,11 @@ The script creates the Convex user row if it does not exist yet, so it works
 even before you have done anything in the app. It is idempotent: running it
 again on an administrator says so and does nothing.
 
+It accepts either the Clerk user id or the email address. The user is
+looked up among the Convex rows first, and then — because **Clerk owns the
+identities** — in Clerk itself, so it also works for somebody who has not
+done anything in the app yet and therefore has no Convex row.
+
 Under the hood it calls the internal `users.bootstrapAdmin` mutation, which
 needs the Convex deployment to be reachable:
 
@@ -298,9 +303,10 @@ export CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210
 export CONVEX_SELF_HOSTED_ADMIN_KEY="$(cat /tmp/lendloop-convex-admin-key.txt)"
 ```
 
-The script reads both from the environment when they are set, and the admin
-key from `/tmp/lendloop-convex-admin-key.txt` otherwise — which is where the
-setup script writes it.
+The script reads `.env.local` itself, so nothing has to be exported. The
+admin key comes from the environment when it is set, and from
+`/tmp/lendloop-convex-admin-key.txt` otherwise — which is where the setup
+script writes it.
 
 > **Why it is a script and not a button.** A public "make me an admin"
 > endpoint would be a self-promotion hole: anybody could make themselves an
