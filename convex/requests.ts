@@ -4,6 +4,7 @@ import { requireUser, requireUserForRead, requireUserForList, isAdmin } from "./
 import { RuleError, assertRule, normalizeText, validateDateRange } from "./lib/rules";
 import { toolNameMap } from "./lib/toolNames";
 import { loanTimezone } from "./lib/timezone";
+import { startOfDay } from "./lib/dates";
 import { emitEvent } from "./lib/events";
 import { loanBlocksRange, loanHoldsTool } from "./lib/toolStatus";
 
@@ -279,6 +280,22 @@ export const approveRequest = mutation({
       throw new RuleError("not_found", "Tool not found.");
     }
 
+    // The request's range has to still be valid.
+    //
+    // A request can sit pending for a long time. If it was made for next
+    // week and the lender gets to it in a fortnight, approving it would
+    // create a loan that was overdue the moment it was born — and the
+    // reminder workflow would then chase a borrower for a loan that never
+    // had a useful delivery window.
+    //
+    // The request is not silently approved: the lender is told to ask the
+    // borrower for new dates.
+    assertRule(
+      request.endDate >= startOfToday(),
+      "request_expired",
+      "This request's dates have passed. Ask the borrower for new dates before approving it.",
+    );
+
     // Approving is a reservation of the tool for a date range. Another
     // loan may already exist for a *different* range — that is a legitimate
     // future booking — but not for an overlapping one.
@@ -445,6 +462,15 @@ export const cancelRequest = mutation({
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                     */
 /* -------------------------------------------------------------------------- */
+
+/**
+ * The start of today, in the loan timezone.
+ *
+ * A request is expired once its last day is before today.
+ */
+function startOfToday(): number {
+  return startOfDay(Date.now(), loanTimezone());
+}
 
 function dateErrorMessage(reason: string): string {
   switch (reason) {

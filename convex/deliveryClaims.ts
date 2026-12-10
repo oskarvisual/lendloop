@@ -4,6 +4,9 @@ import { internalMutation, internalQuery } from "./_generated/server";
 /**
  * The state of a delivery lease.
  *
+ *  - `queued`    — the event is recorded but no attempt has claimed it yet.
+ *    The payload is on disk before the delivery action runs, so an action
+ *    that dies before claiming it cannot lose the event.
  *  - `pending`   — an attempt is in flight and owns the lease.
  *  - `delivered` — the event went out. **Terminal**: the event is never
  *    delivered again.
@@ -13,6 +16,7 @@ import { internalMutation, internalQuery } from "./_generated/server";
  *    **Terminal**: the sweeper stops re-driving it.
  */
 export type DeliveryState =
+  | "queued"
   | "pending"
   | "delivered"
   | "released"
@@ -28,12 +32,72 @@ export type DeliveryState =
 export const DELIVERY_LEASE_MS = 60_000;
 
 /**
+ * Record an event that is waiting to be delivered.
+ *
+ * This runs in the **same mutation** as the business change that produced
+ * the event, so the payload is on disk before the delivery action is even
+ * scheduled.
+ *
+ * ## Why the payload has to exist before the action runs
+ *
+ * The delivery action creates the claim row when it starts. If the action
+ * died before it got that far — the deployment restarted, the action threw
+ * on its first instruction — there would be **no row at all**, and the
+ * sweeper would have nothing to recover. The event would be lost, silently.
+ *
+ * Recording the event first closes that gap: the sweeper looks for
+ * `queued` claims, finds the payload, and drives it. The action then claims
+ * the row that is already there.
+ *
+ * ## Why it is safe to record twice
+ *
+ * The event id is the key. Recording an event that is already recorded
+ * leaves the existing row alone: a `queued` row is left queued, and a row
+ * that has already been claimed or completed is not disturbed. So the
+ * business change and the recovery can both record the event without
+ * stepping on each other.
+ */
+export const recordPendingDelivery = internalMutation({
+  args: {
+    eventId: v.string(),
+    event: v.any(),
+    now: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    const now = args.now ?? Date.now();
+
+    const existing = await ctx.db
+      .query("deliveryClaims")
+      .withIndex("by_eventId", (q) => q.eq("eventId", args.eventId))
+      .unique();
+
+    if (existing !== null) {
+      // Already recorded. Leave the state alone: a claimed or completed
+      // claim must not be reset by a late recording.
+      return { recorded: false, state: existing.state as DeliveryState };
+    }
+
+    await ctx.db.insert("deliveryClaims", {
+      eventId: args.eventId,
+      state: "queued",
+      event: args.event,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    return { recorded: true, state: "queued" as DeliveryState };
+  },
+});
+
+/**
  * Claim an event for delivery.
  *
  * The claim is a **lease**, not a bare existence marker:
  *
  *  - `delivered` and `failed` are terminal. The event is never sent again,
  *    whatever the attempt number.
+ *  - `queued` is recorded but not yet owned by an attempt. The first
+ *    attempt takes it.
  *  - `pending` is owned by one attempt. Another attempt may take it only
  *    once the lease has expired, which is how a crashed attempt is
  *    recovered.
@@ -86,7 +150,7 @@ export const claimDelivery = internalMutation({
       const leaseIsStale =
         existing.state === "pending" && now > leaseExpiresAt;
 
-      if (existing.state === "released" || leaseIsStale) {
+      if (existing.state === "queued" || existing.state === "released" || leaseIsStale) {
         await ctx.db.patch(existing._id, {
           state: "pending",
           attempt,
@@ -103,6 +167,8 @@ export const claimDelivery = internalMutation({
           claimed: true,
           state: "pending" as DeliveryState,
           recoveredStaleLease: leaseIsStale,
+          // The row was recorded but nobody had claimed it yet.
+          tookQueuedEvent: existing.state === "queued",
         };
       }
 
@@ -279,6 +345,23 @@ export const findRecoverableDeliveries = internalQuery({
       attempt: number;
       event: unknown;
     }> = [];
+
+    // A `queued` event was recorded but never delivered. Its delivery
+    // action died before it could claim it, so there is no lease to expire
+    // — the event simply has no owner.
+    const queued = await ctx.db
+      .query("deliveryClaims")
+      .withIndex("by_state", (q) => q.eq("state", "queued"))
+      .take(limit);
+
+    for (const row of queued) {
+      recoverable.push({
+        eventId: row.eventId,
+        state: "queued",
+        attempt: row.attempt ?? 1,
+        event: row.event,
+      });
+    }
 
     // A released lease is free for the next attempt.
     const released = await ctx.db

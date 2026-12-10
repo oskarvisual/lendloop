@@ -27,13 +27,26 @@
 #  - `scripts/fix-n8n-*.mjs` — the patches. Edit these when a patch needs to
 #    change.
 #
-# Usage: ./scripts/build-n8n-workflows.sh
+# Usage:
+#   ./scripts/build-n8n-workflows.sh          build, refusing to discard work
+#   ./scripts/build-n8n-workflows.sh --force  build, overwriting local changes
+#
+# The `--force` flag is for the case where the change in the generated file
+# really is disposable — a stale experiment, for instance.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
 BASE_DIR="n8n/base"
 OUT_DIR="n8n/workflows"
+FORCE=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --force) FORCE=1 ;;
+    *) echo "error: unknown option $arg" >&2; exit 2 ;;
+  esac
+done
 
 if [ ! -d "$BASE_DIR" ]; then
   echo "error: $BASE_DIR does not exist. The workflow source lives there." >&2
@@ -53,6 +66,22 @@ if [ -n "$(git status --porcelain -- "$BASE_DIR")" ]; then
   echo "       (The build copies the source, so an uncommitted edit would be" >&2
   echo "        silently baked into the generated workflows.)" >&2
   git --no-pager status --short -- "$BASE_DIR" >&2 || true
+  exit 1
+fi
+
+# The generated files are overwritten by every build, so a local change to
+# one of them would be lost. The source is guarded above; this guards the
+# output.
+#
+# `git status --porcelain` sees both modified and untracked files, which
+# `git diff` does not.
+if [ "$FORCE" -eq 0 ] && [ -n "$(git status --porcelain -- "$OUT_DIR")" ]; then
+  echo "error: $OUT_DIR has uncommitted changes." >&2
+  echo "       The build overwrites the generated workflows, so those changes" >&2
+  echo "       would be lost." >&2
+  echo >&2
+  echo "       Commit them, or pass --force if they are disposable." >&2
+  git --no-pager status --short -- "$OUT_DIR" >&2 || true
   exit 1
 fi
 

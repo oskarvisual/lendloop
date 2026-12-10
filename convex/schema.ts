@@ -206,6 +206,10 @@ export default defineSchema({
     eventId: v.string(),
     state: v.optional(
       v.union(
+        // `queued` — the event is recorded but no attempt owns it yet. The
+        // payload is on disk before the delivery action runs, so an action
+        // that dies before it claims the event cannot lose it.
+        v.literal("queued"),
         v.literal("pending"),
         v.literal("delivered"),
         v.literal("released"),

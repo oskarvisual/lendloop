@@ -429,6 +429,14 @@ not overlap.
   those days. The check and the insert happen in the same transaction, so two
   approvals racing on the same dates cannot both succeed.
 
+**A pending request cannot be approved once its dates have passed.** A
+request can sit pending for weeks. Approving it afterwards would create a
+loan that was overdue the moment it was born — and the reminder workflow
+would then chase a borrower for a loan that never had a useful delivery
+window. The approval is refused with a message that says what to do: *"This
+request's dates have passed. Ask the borrower for new dates before approving
+it."*
+
 **A loan that is overdue and not returned blocks every later range.** The
 rule has three cases, and the distinction matters:
 
@@ -556,12 +564,25 @@ one whose owner died while holding it, is *claimable* — but claimable is not
 the same as claimed. The **sweeper** (`deliverySweeper.sweepDeliveries`) runs
 every minute and re-drives anything that is not `delivered` and not `failed`:
 
+- a `queued` claim — the event was recorded but its delivery never started;
 - a `released` claim — the attempt failed and the retry was lost;
 - a `pending` claim whose lease expired — the attempt died holding it.
 
 For the sweeper to re-drive an event it needs the **event payload**, so the
 payload is stored on the claim row itself. Without it, the sweeper would know
 the event id but not what to send.
+
+**The payload is written before the delivery is scheduled.** The delivery
+action creates the claim row when it starts, so an action that died before
+that left *no row at all* — and the sweeper had nothing to recover. The
+event is therefore recorded by `recordPendingDelivery` in the **same
+mutation** as the business change that produced it, before the delivery is
+scheduled. The row starts in the `queued` state — recorded, but not yet
+owned by an attempt — and the first attempt claims it.
+
+Because the recording happens in the same transaction as the business
+change, there is no window in which the change is committed but the event is
+not recorded: either both happen or neither does.
 
 The sweeper is driven two ways, because neither is reliable alone:
 
@@ -816,6 +837,7 @@ npm run lint
 | `tests/toolHoldings.test.ts`       | A loan holds the tool until it is returned; an unavailable tool refuses requests in Convex; returning a loan emits an event. |
 | `tests/queryClock.test.ts`         | The query time is an argument, rounded to the minute, so a date boundary wakes the subscription. |
 | `tests/toolHoldings.test.ts`       | A loan holds the tool until it is returned; an unavailable tool refuses requests; returning a loan emits an event; an overdue loan blocks every later range. |
+| `tests/eventRecording.test.ts`     | The event is recorded before it is delivered, the sweeper finds it, a cancelled sweep does not count as a running chain, and an expired request cannot be approved. |
 | `tests/operationResults.test.ts`   | The effect and its result are written together; a repeat replays the result; the retention window outlives the signature window. |
 | `tests/operationResults.test.ts`   | The effect and its result are written together; a repeat replays the result. |
 
@@ -888,6 +910,8 @@ delivering what it finds, and the sweeper chain being self-sustaining.
 | A lent tool can still be requested for other dates        | Open a lent tool ⇒ the request button is enabled. |
 | An overdue, unreturned loan blocks a later booking        | Request a tool with an overdue loan ⇒ `has not been returned yet`. |
 | The production build prerenders                          | `npm run build` ⇒ every page prerenders, no unstable-value error. |
+| An undelivered event is recovered                        | Record an event without delivering it ⇒ the sweeper finds it and delivers it. |
+| An expired request cannot be approved                    | Approve a request whose dates have passed ⇒ `dates have passed`. |
 | A failed delivery is retried                               | Point the webhook at a dead port ⇒ the lease is released and a later attempt is accepted. |
 | An orphaned delivery is recovered                          | Release a lease without scheduling a retry ⇒ the sweeper finds it and delivers it. |
 | An event that gave up is not retried                      | Exhaust the attempts ⇒ the claim is terminal and the sweeper ignores it. |

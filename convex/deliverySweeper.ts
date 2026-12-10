@@ -193,8 +193,18 @@ export const ensureSweeperRunning = internalMutation({
       row.name.includes("deliverySweeper") &&
       row.name.includes("sweepDeliveries");
 
+    // Only a **pending** sweep counts as a running chain.
+    //
+    // A sweep that has already run, failed or been cancelled is not a chain
+    // anybody is relying on, even if its scheduled time is in the future: a
+    // cancelled run keeps its slot in the scheduler's history, and treating
+    // it as "already running" would mean the sweeper never starts again.
+    const isPending = (row: { state?: { kind?: string } }) =>
+      row.state?.kind === "pending";
+
     const nextSweep = scheduled
       .filter(isSweep)
+      .filter(isPending)
       .map((row) => row.scheduledTime ?? 0)
       .filter((time) => time > now)
       .sort((a, b) => a - b)[0];

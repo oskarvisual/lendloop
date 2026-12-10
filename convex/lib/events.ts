@@ -68,6 +68,22 @@ export async function emitEvent(
   if (input.startDate !== undefined) event.startDate = input.startDate;
   if (input.dueDate !== undefined) event.dueDate = input.dueDate;
 
+  // Record the event **before** scheduling its delivery.
+  //
+  // The delivery action creates the claim row when it starts. If the action
+  // died before it got that far there would be no row, and the sweeper would
+  // have nothing to recover: the event would be lost silently. Recording it
+  // here — in the same mutation as the business change — puts the payload on
+  // disk first, so the sweeper can always find it.
+  //
+  // This is in the same transaction as the business change, so either both
+  // happen or neither does. There is no window in which the change is
+  // committed but the event is not recorded.
+  await ctx.runMutation(internal.deliveryClaims.recordPendingDelivery, {
+    eventId: event.eventId,
+    event,
+  });
+
   await ctx.scheduler.runAfter(0, internal.delivery.deliverEvent, { event });
 
   // Make sure the delivery sweeper is running. It schedules its own next
