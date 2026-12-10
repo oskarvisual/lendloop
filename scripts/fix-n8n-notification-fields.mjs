@@ -39,6 +39,8 @@ const MESSAGES = {
     \`Your request for "\${b.toolName ?? 'the tool'}" was declined.\`,
   'request.cancelled': (b) =>
     \`The request for "\${b.toolName ?? 'the tool'}" was cancelled.\`,
+  'request.returned': (b) =>
+    \`The tool "\${b.toolName ?? 'the tool'}" has been returned.\`,
 };
 
 const message = MESSAGES[body.type](body);
