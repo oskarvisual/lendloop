@@ -129,15 +129,15 @@ npm install
 npm run setup
 ```
 
-The setup script does the rest, and it is **safe to run more than once** — it
-never destroys your data:
+The setup script can be run more than once. It preserves the n8n volume and
+existing workflows, including edits made in n8n:
 
 1. checks Node, npm and Docker;
 2. creates `.env.local` from `packages/n8n/.env.example`, with working local
    defaults;
 3. starts a **self-hosted Convex backend** in Docker;
 4. sets the deployment's environment and deploys the Convex functions;
-5. starts **n8n**, imports the workflows and **activates** them;
+5. starts **n8n**, imports and activates any missing LendLoop workflows;
 6. seeds sample data (once your Clerk keys are real).
 
 It prints the URLs when it is done.
@@ -150,6 +150,13 @@ It prints the URLs when it is done.
 > n8n credentials and execution history survive. The destructive version is
 > a separate command, `npm run n8n:reset` — see
 > [Resetting n8n](#resetting-n8n-the-destructive-way).
+
+Existing workflows are left untouched, even if they are inactive or have
+local edits. A repeat setup does not automatically install workflow updates.
+To update one, first export or back it up in n8n, then manually import the
+corresponding JSON from `packages/n8n/workflows/` and manage activation and
+webhook conflicts in n8n. The reset command deletes the n8n volume and all
+of its workflows, credentials and execution history.
 
 ### 3. Configure Clerk
 
@@ -293,7 +300,8 @@ again on an administrator says so and does nothing.
 It accepts either the Clerk user id or the email address. The user is
 looked up among the Convex rows first, and then — because **Clerk owns the
 identities** — in Clerk itself, so it also works for somebody who has not
-done anything in the app yet and therefore has no Convex row.
+done anything in the app yet and therefore has no Convex row. Lookup in Clerk
+requires a valid `CLERK_SECRET_KEY` in the root `.env.local` and network access.
 
 Under the hood it calls the internal `users.bootstrapAdmin` mutation, which
 needs the Convex deployment to be reachable:
@@ -419,13 +427,13 @@ npm run grant-admin -- <id>   # make somebody an administrator
 npm run n8n:up            # start n8n
 npm run n8n:down          # stop it
 npm run n8n:logs          # follow the logs
-npm run n8n:setup         # re-import and re-activate the workflows — safe to repeat
+npm run n8n:setup         # import and activate missing workflows; preserve existing ones
 npm run n8n:reset         # wipe n8n — DESTRUCTIVE, see below
 npm run workflows:build   # regenerate the workflows from packages/n8n/base
 npm run convex:dev        # push the Convex functions
 ```
 
-`npm run n8n:reset` is the only destructive command: it removes the n8n
+`npm run n8n:reset` removes the n8n
 volume, so the credentials, the owner account and the execution history are
 gone. `npm run n8n:setup` and `npm run setup` leave all of it alone.
 

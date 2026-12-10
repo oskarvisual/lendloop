@@ -10,10 +10,9 @@
 // *version*, it does not activate anything — so this uses the REST API:
 // `POST /rest/workflows/:id/activate` with the workflow's `versionId`.
 //
-// It also removes the previous copy of a LendLoop workflow first. An import
-// creates a *new* workflow rather than replacing one, so without this the
-// list fills up with duplicates and the webhook keeps answering on the
-// stale copy.
+// Existing workflows are preserved, including edits made in n8n. Only
+// missing workflows are imported. Updating existing workflows is a separate
+// manual operation so a repeat setup cannot destroy the user's work.
 //
 // Usage: node scripts/n8n-activate-workflows.mjs
 const N8N_URL = process.env.N8N_URL ?? "http://127.0.0.1:5678";
@@ -71,82 +70,25 @@ async function main() {
   const body = await listResponse.json();
   const workflows = Array.isArray(body) ? body : body.data ?? [];
 
-  // --- remove the previous copies ---------------------------------------------
-  //
-  // An import adds a workflow rather than replacing one, so the previous
-  // copy has to go. Everything is removed and the import is done fresh, so
-  // the active workflow is always the one that was just imported.
-  const owned = workflows.filter((workflow) => OWNED.test(workflow.name ?? ""));
-  const keep = new Set();
-
-  for (const workflow of owned) {
-    // An active workflow holds its webhook path, and the new workflow wants
-    // the same one — so the old copy has to be deactivated *before* it is
-    // deleted, or the activation below fails with a 409 conflict.
-    if (workflow.active) {
-      await fetch(`${N8N_URL}/rest/workflows/${workflow.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json", Cookie: cookie },
-        body: JSON.stringify({ active: false }),
-      });
-    }
-
-    // A *published* workflow cannot be deleted either: n8n keeps a published
-    // version, and the new import wants the same name. Unpublishing first
-    // releases both the version and the webhook path.
-    //
-    // The endpoint is on the public API (`/api/v1`), not on `/rest`.
-    const unpublish = await fetch(
-      `${N8N_URL}/api/v1/workflows/${workflow.id}/unpublish`,
-      { method: "POST", headers: { Cookie: cookie } },
-    );
-    if (!unpublish.ok && unpublish.status !== 404) {
-      const text = await unpublish.text();
-      throw new Error(
-        `Unpublishing "${workflow.name}" failed with ${unpublish.status}: ` +
-          text.slice(0, 200),
-      );
-    }
-
-    // An archived workflow can be deleted; a live one cannot. Archiving is
-    // the step n8n requires before a delete.
-    const archive = await fetch(
-      `${N8N_URL}/rest/workflows/${workflow.id}/archive`,
-      { method: "POST", headers: { Cookie: cookie } },
-    );
-    if (!archive.ok && archive.status !== 404) {
-      const text = await archive.text();
-      throw new Error(
-        `Archiving "${workflow.name}" failed with ${archive.status}: ` +
-          text.slice(0, 200),
-      );
-    }
-
-    const response = await fetch(`${N8N_URL}/rest/workflows/${workflow.id}`, {
-      method: "DELETE",
-      headers: { Cookie: cookie },
-    });
-
-    if (!response.ok) {
-      const text = await response.text();
-      throw new Error(
-        `Removing the previous copy of "${workflow.name}" failed with ` +
-          `${response.status}: ${text.slice(0, 200)}`,
-      );
-    }
-
-    console.log(`  removed the previous copy of "${workflow.name}"`);
-  }
-
-  // --- import ------------------------------------------------------------------
+  // Import only absent workflows; never replace or activate existing ones.
   const { execFileSync } = await import("node:child_process");
+  const { readFileSync, readdirSync } = await import("node:fs");
+  const workflowDir = new URL("../packages/n8n/workflows/", import.meta.url);
   const CONTAINER = process.env.N8N_CONTAINER ?? "lendloop-n8n";
-  execFileSync(
-    "docker",
-    ["exec", CONTAINER, "n8n", "import:workflow", "--separate", "--input=/workflows/"],
-    { stdio: "pipe" },
-  );
-  console.log("  imported the workflows");
+  const existingNames = new Set(workflows.map((workflow) => workflow.name));
+  const importedNames = new Set();
+  for (const file of readdirSync(workflowDir).filter((name) => name.endsWith(".json"))) {
+    const workflow = JSON.parse(readFileSync(new URL(file, workflowDir), "utf8"));
+    if (!OWNED.test(workflow.name ?? "")) throw new Error(`Unexpected workflow name in ${file}`);
+    if (existingNames.has(workflow.name)) {
+      console.log(`  preserved existing workflow: ${workflow.name}`);
+      continue;
+    }
+    execFileSync("docker", ["exec", CONTAINER, "n8n", "import:workflow", `--input=/workflows/${file}`], { stdio: "pipe" });
+    importedNames.add(workflow.name);
+    existingNames.add(workflow.name);
+    console.log(`  imported: ${workflow.name}`);
+  }
 
   // --- activate ----------------------------------------------------------------
   const afterImport = await fetch(`${N8N_URL}/rest/workflows`, {
@@ -158,7 +100,7 @@ async function main() {
   let activated = 0;
 
   for (const workflow of imported) {
-    if (!OWNED.test(workflow.name ?? "")) {
+    if (!importedNames.has(workflow.name)) {
       continue;
     }
     if (workflow.active) {

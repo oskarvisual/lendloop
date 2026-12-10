@@ -154,21 +154,23 @@ const match = users.find(
  * user has this email". Convex only has a row for a user who has done
  * something in the app, so a brand-new account is not there yet.
  */
-async function clerkUserByEmail(email) {
+async function clerkUserByTarget(value, byId) {
   const secret = process.env.CLERK_SECRET_KEY;
   if (!secret) {
     return null;
   }
   try {
     const response = await fetch(
-      "https://api.clerk.com/v1/users?email_address=" +
-        encodeURIComponent(email),
+      byId
+        ? "https://api.clerk.com/v1/users/" + encodeURIComponent(value)
+        : "https://api.clerk.com/v1/users?email_address=" + encodeURIComponent(value),
       { headers: { Authorization: `Bearer ${secret}` } },
     );
     if (!response.ok) {
       return null;
     }
     const body = await response.json();
+    if (byId) return body.id ? body : null;
     const list = Array.isArray(body) ? body : body.data ?? [];
     return list[0] ?? null;
   } catch {
@@ -188,9 +190,9 @@ let email = match?.email;
 let name = match?.name;
 
 let clerkUser = null;
-if (!match && !looksLikeClerkId) {
+if (!match) {
   // Not in Convex: try Clerk, which owns the identities.
-  clerkUser = await clerkUserByEmail(target.trim());
+  clerkUser = await clerkUserByTarget(target.trim(), looksLikeClerkId);
   if (clerkUser) {
     clerkId = clerkUser.id;
     email = clerkUser.email_addresses?.[0]?.email_address ?? email;

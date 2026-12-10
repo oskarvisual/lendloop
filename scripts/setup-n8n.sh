@@ -64,10 +64,8 @@ npm run workflows:build --workspace @lendloop/n8n >/dev/null
 # needs a session, so it comes first.
 node "$REPO_ROOT/scripts/n8n-setup-owner.mjs" 2>&1 | grep -E "^status:" || true
 
-# This removes the previous copy of each LendLoop workflow, imports the
-# current ones, and activates them. An import creates a *new* workflow
-# rather than replacing one, so without the removal the list would fill up
-# with duplicates and the webhook would keep answering on the stale copy.
+# Existing workflows are preserved. Only workflows missing by name are
+# imported and activated; edits and deliberately inactive workflows remain.
 node "$REPO_ROOT/scripts/n8n-activate-workflows.mjs"
 
 echo "    restarting so the webhooks register"

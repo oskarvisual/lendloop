@@ -109,6 +109,9 @@ say "starting the self-hosted Convex backend"
 
 if docker ps --format '{{.Names}}' | grep -qx "$CONVEX_CONTAINER"; then
   echo "    $CONVEX_CONTAINER is already running"
+elif docker ps -a --format '{{.Names}}' | grep -qx "$CONVEX_CONTAINER"; then
+  docker start "$CONVEX_CONTAINER" >/dev/null
+  echo "    started the existing $CONVEX_CONTAINER"
 else
   CONVEX_INSTANCE_SECRET="$(openssl rand -hex 32)"
 
