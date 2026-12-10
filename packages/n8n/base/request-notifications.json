@@ -1,5 +1,5 @@
 {
-  "name": "LendLoop — Request notifications",
+  "name": "LendLoop \u2014 Request notifications",
   "nodes": [
     {
       "id": "ll000000-0000-4000-8000-000000000001",
@@ -45,7 +45,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "// Strict schema validation before any side effect.\n//\n// The payload is deliberately small: an event type, the ids involved and the\n// recipient. No descriptions, no email addresses, no free-text messages.\nconst body = $input.first().json.body ?? {};\n\nconst ALLOWED_TYPES = [\n  'request.created',\n  'request.approved',\n  'request.declined',\n  'request.cancelled',\n];\n\nfunction fail(message) {\n  throw new Error(`Invalid payload: ${message}`);\n}\n\nif (typeof body.eventId !== 'string' || body.eventId.length === 0) {\n  fail('missing eventId');\n}\nif (!ALLOWED_TYPES.includes(body.type)) {\n  fail(`unknown type \"${body.type}\"`);\n}\nif (typeof body.recipientId !== 'string' || body.recipientId.length === 0) {\n  fail('missing recipientId');\n}\nif (typeof body.occurredAt !== 'number' || !Number.isFinite(body.occurredAt)) {\n  fail('missing occurredAt');\n}\nif (body.requestId !== undefined && typeof body.requestId !== 'string') {\n  fail('invalid requestId');\n}\nif (body.loanId !== undefined && typeof body.loanId !== 'string') {\n  fail('invalid loanId');\n}\nif (body.toolName !== undefined && typeof body.toolName !== 'string') {\n  fail('invalid toolName');\n}\nif (body.toolName !== undefined && body.toolName.length > 80) {\n  fail('toolName too long');\n}\n\n// The idempotency key is derived from the event id, so a retried delivery\n// maps onto the same Convex activity row.\nconst idempotencyKey = `n8n:${body.eventId}`;\n\nreturn [{ json: { body, idempotencyKey } }];"
+        "jsCode": "// Strict schema validation before any side effect.\n//\n// The payload is deliberately small: an event type, the ids involved and the\n// recipient. No descriptions, no email addresses, no free-text messages.\nconst body = $input.first().json.body ?? {};\n\nconst ALLOWED_TYPES = [\n  'request.created',\n  'request.approved',\n  'request.declined',\n  'request.cancelled',\n  'request.returned',\n];\n\nfunction fail(message) {\n  throw new Error(`Invalid payload: ${message}`);\n}\n\nif (typeof body.eventId !== 'string' || body.eventId.length === 0) {\n  fail('missing eventId');\n}\nif (!ALLOWED_TYPES.includes(body.type)) {\n  fail(`unknown type \"${body.type}\"`);\n}\nif (typeof body.recipientId !== 'string' || body.recipientId.length === 0) {\n  fail('missing recipientId');\n}\nif (typeof body.occurredAt !== 'number' || !Number.isFinite(body.occurredAt)) {\n  fail('missing occurredAt');\n}\nif (body.requestId !== undefined && typeof body.requestId !== 'string') {\n  fail('invalid requestId');\n}\nif (body.loanId !== undefined && typeof body.loanId !== 'string') {\n  fail('invalid loanId');\n}\nif (body.toolName !== undefined && typeof body.toolName !== 'string') {\n  fail('invalid toolName');\n}\nif (body.toolName !== undefined && body.toolName.length > 80) {\n  fail('toolName too long');\n}\n\n// The idempotency key is derived from the event id, so a retried delivery\n// maps onto the same Convex activity row.\nconst idempotencyKey = `n8n:${body.eventId}`;\n\nreturn [{ json: { body, idempotencyKey } }];"
       },
       "notes": "Rejects malformed or unexpected payloads before doing any work."
     },
@@ -179,7 +179,8 @@
           "timeout": 10000
         }
       },
-      "notes": "Marks the failure in Convex so it is visible in the dashboard."
+      "notes": "Marks the failure in Convex so it is visible in the dashboard.",
+      "onError": "continueErrorOutput"
     },
     {
       "id": "ll000000-0000-4000-8000-000000000008",
@@ -195,6 +196,24 @@
         "responseBody": "={{ { ok: true, eventId: $json.eventId } }}",
         "options": {}
       }
+    },
+    {
+      "id": "ll000000-0000-4000-8000-000000000009",
+      "name": "Respond failure",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        760,
+        220
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, eventId: $json.eventId ?? $('Build notification').first().json.eventId ?? null, error: $json.error?.message ?? $('Notify user').first().error?.message ?? 'the notification could not be delivered' } }}",
+        "options": {
+          "responseCode": 502
+        }
+      },
+      "notes": "Answers 502 so the caller retries instead of treating the delivery as complete."
     }
   ],
   "connections": {
@@ -275,7 +294,14 @@
       "main": [
         [
           {
-            "node": "Respond",
+            "node": "Respond failure",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond failure",
             "type": "main",
             "index": 0
           }
