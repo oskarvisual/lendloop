@@ -5,6 +5,7 @@ import { useParams } from "next/navigation";
 import { useState } from "react";
 import { useMutation } from "convex/react";
 import { useAuthedQuery } from "@/hooks/useAuthedQuery";
+import { useRoundedMinute } from "@/hooks/useRoundedMinute";
 import { api } from "@convex/_generated/api";
 import { Badge, Button, Card, EmptyState, PageHeading, Skeleton } from "@/components/ui";
 import { StatusMessage } from "@/components/ConfirmDialog";
@@ -32,7 +33,10 @@ export function ToolDetail() {
   const params = useParams<{ toolId: string }>();
   const toolId = params.toolId as never;
 
-  const tool = useAuthedQuery(api.tools.getTool, { toolId });
+  // The time is supplied by the client so the subscription re-runs when a
+  // loan boundary is crossed. See `useRoundedMinute`.
+  const now = useRoundedMinute();
+  const tool = useAuthedQuery(api.tools.getTool, { toolId, now });
   const createRequest = useMutation(api.requests.createRequest);
 
   const [startDate, setStartDate] = useState(todayInput);
@@ -97,7 +101,16 @@ export function ToolDetail() {
     );
   }
 
-  const canRequest = tool.status === "available" && !tool.isOwner;
+  // A tool can be booked for several date ranges at once, so the *current*
+  // availability does not decide whether a request is possible: a tool that
+  // is lent now or reserved for next week can still be requested for a
+  // range that does not overlap. The overlap is checked by the backend when
+  // the request is created.
+  //
+  // What does block a request is the owner marking the tool unavailable —
+  // that is a deliberate "not for lending at the moment", not a fact about
+  // the dates.
+  const canRequest = tool.status !== "unavailable" && !tool.isOwner;
 
   return (
     <div className="mx-auto w-full max-w-3xl px-4 py-10">
@@ -193,7 +206,13 @@ export function ToolDetail() {
                 <p className="text-xs text-muted">
                   {tool.isOwner
                     ? "This is your listing — you can't request it."
-                    : "This tool is not available right now."}
+                    : "The owner has marked this tool as unavailable."}
+                </p>
+              ) : null}
+              {canRequest && tool.status !== "available" ? (
+                <p className="text-xs text-muted">
+                  This tool is {tool.status} right now. You can still request
+                  it for dates that do not clash.
                 </p>
               ) : null}
             </form>

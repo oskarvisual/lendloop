@@ -61,6 +61,7 @@ export const ACTIVITY_TYPES = [
   "request.approved",
   "request.declined",
   "request.cancelled",
+  "request.returned",
   "loan.reminder_sent",
   "automation.failed",
 ] as const;

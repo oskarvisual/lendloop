@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useAuthedQuery } from "@/hooks/useAuthedQuery";
+import { useRoundedMinute } from "@/hooks/useRoundedMinute";
 import { api } from "@convex/_generated/api";
 import { EmptyState, PageHeading, Skeleton } from "@/components/ui";
 import { ToolForm } from "@/components/ToolForm";
@@ -15,7 +16,8 @@ export function EditListing() {
   const router = useRouter();
   const toolId = params.toolId as never;
 
-  const tool = useAuthedQuery(api.tools.getTool, { toolId });
+  const now = useRoundedMinute();
+  const tool = useAuthedQuery(api.tools.getTool, { toolId, now });
 
   if (tool === undefined) {
     return (

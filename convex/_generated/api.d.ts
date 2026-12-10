@@ -20,6 +20,7 @@ import type * as devSeed from "../devSeed.js";
 import type * as http from "../http.js";
 import type * as http_auth from "../http/auth.js";
 import type * as lib_auth from "../lib/auth.js";
+import type * as lib_clock from "../lib/clock.js";
 import type * as lib_dates from "../lib/dates.js";
 import type * as lib_events from "../lib/events.js";
 import type * as lib_rules from "../lib/rules.js";
@@ -54,6 +55,7 @@ declare const fullApi: ApiFromModules<{
   http: typeof http;
   "http/auth": typeof http_auth;
   "lib/auth": typeof lib_auth;
+  "lib/clock": typeof lib_clock;
   "lib/dates": typeof lib_dates;
   "lib/events": typeof lib_events;
   "lib/rules": typeof lib_rules;

@@ -7,6 +7,7 @@ import { useState } from "react";
 import { api } from "../../convex/_generated/api";
 import { Badge, Button, Card, EmptyState, Skeleton } from "@/components/ui";
 import { CATEGORY_LABELS, type ToolCategory } from "../../convex/schema";
+import { useRoundedMinute } from "@/hooks/useRoundedMinute";
 
 /**
  * Public landing page.
@@ -16,7 +17,8 @@ import { CATEGORY_LABELS, type ToolCategory } from "../../convex/schema";
  * history are never sent to anonymous visitors.
  */
 export default function LandingPage() {
-  const tools = useQuery(api.tools.listPublicTools, {});
+  const now = useRoundedMinute();
+  const tools = useQuery(api.tools.listPublicTools, { now });
   const [activeCategory, setActiveCategory] = useState<string | null>(null);
 
   const categories = Object.entries(CATEGORY_LABELS) as [

@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useMutation } from "convex/react";
 import { api } from "@convex/_generated/api";
 import { useAuthedQuery } from "@/hooks/useAuthedQuery";
+import { useRoundedMinute } from "@/hooks/useRoundedMinute";
 import { Badge, Button, Card, EmptyState, PageHeading, Skeleton } from "@/components/ui";
 import { ConfirmDialog, StatusMessage } from "@/components/ConfirmDialog";
 import { formatDate } from "@/lib/dates";
@@ -19,7 +20,8 @@ import { formatDate } from "@/lib/dates";
 export default function AdminPage() {
   const me = useAuthedQuery(api.users.me, {});
   const users = useAuthedQuery(api.users.listUsers, {});
-  const tools = useAuthedQuery(api.tools.listAllTools, {});
+  const now = useRoundedMinute();
+  const tools = useAuthedQuery(api.tools.listAllTools, { now });
   const loans = useAuthedQuery(api.loans.listAllLoans, {});
   const setUserFlags = useMutation(api.users.setUserFlags);
 

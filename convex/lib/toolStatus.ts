@@ -11,7 +11,8 @@ import type { QueryCtx, MutationCtx } from "../_generated/server";
  *
  * The rules:
  *
- *  - `lent`      — a loan is running *now* (`startDate <= now <= dueDate`).
+ *  - `lent`      — a loan is running: it has started and has not been
+ *    returned.
  *  - `reserved`  — a loan exists but has not started yet.
  *  - `available` — no loan holds it.
  *
@@ -19,6 +20,37 @@ import type { QueryCtx, MutationCtx } from "../_generated/server";
  * deliberate choice by the owner, not a fact about the loans.
  */
 export type DerivedToolStatus = "available" | "reserved" | "lent";
+
+/**
+ * Whether a loan still holds the tool.
+ *
+ * A loan holds the tool from its start date until it is **returned** — not
+ * until its due date. The due date is when the loan *becomes overdue*, not
+ * when the tool comes back: a borrower who keeps the tool past the due date
+ * still has it. Marking the tool `available` at the due date would let
+ * somebody else book a tool that is physically in the first borrower's
+ * hands.
+ *
+ * Only a `returned` or `cancelled` loan releases the tool.
+ */
+export function loanHoldsTool(
+  loan: Pick<Doc<"loans">, "status" | "startDate" | "dueDate">,
+  now: number,
+): "not-yet" | "held" | "released" {
+  if (loan.status === "returned" || loan.status === "cancelled") {
+    return "released";
+  }
+  if (loan.status !== "active" && loan.status !== "overdue") {
+    return "released";
+  }
+  if (loan.startDate > now) {
+    // A future booking: it does not hold the tool yet.
+    return "not-yet";
+  }
+  // Started and not returned: the tool is in the borrower's hands, whether
+  // or not it is overdue.
+  return "held";
+}
 
 /**
  * Derive a tool's availability from its loans.
@@ -42,24 +74,19 @@ export function deriveToolStatus(
   let reserved = false;
 
   for (const loan of loans) {
-    if (loan.status !== "active") {
-      // A returned, cancelled or overdue-but-closed loan does not hold the
-      // tool. `overdue` loans are still active though — they are running
-      // late, not finished.
-      if (loan.status !== "overdue") {
-        continue;
-      }
+    const holds = loanHoldsTool(loan, now);
+
+    if (holds === "released") {
+      continue;
     }
 
-    if (loan.startDate <= now && now <= loan.dueDate) {
-      // The loan is running right now.
+    if (holds === "held") {
+      // The loan is running: the tool is in the borrower's hands.
       return "lent";
     }
 
-    if (loan.startDate > now) {
-      // A future booking.
-      reserved = true;
-    }
+    // A future booking.
+    reserved = true;
   }
 
   return reserved ? "reserved" : "available";
@@ -87,17 +114,12 @@ export async function activeLoansForTool(
 /**
  * Whether a tool is lent right now.
  *
- * "Right now" means the loan window contains the current instant. The window
- * is inclusive of the return day (`dueDate` is the end of the last day).
+ * "Right now" means the loan has started and has not been returned. The due
+ * date does not matter: an overdue tool is still in the borrower's hands.
  */
 export function isLentNow(
   loans: Array<Pick<Doc<"loans">, "status" | "startDate" | "dueDate">>,
   now: number,
 ): boolean {
-  return loans.some(
-    (loan) =>
-      (loan.status === "active" || loan.status === "overdue") &&
-      loan.startDate <= now &&
-      now <= loan.dueDate,
-  );
+  return loans.some((loan) => loanHoldsTool(loan, now) === "held");
 }

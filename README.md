@@ -363,6 +363,8 @@ Rules enforced server-side (never in the UI):
 | A tool's availability follows its loans; only `available` and `unavailable` can be set by hand. | `convex/tools.ts`              |
 | A tool with an active loan or an open request cannot be deleted. | `convex/tools.ts`                       |
 | Two requests for the same tool conflict only when their date ranges overlap. | `convex/requests.ts`           |
+| A request for a tool marked unavailable is refused.        | `convex/requests.ts`           |
+| A loan holds the tool until it is returned, not until its due date. | `convex/lib/toolStatus.ts` |
 | Every private function verifies the Clerk identity first.  | `convex/lib/auth.ts`                           |
 
 Two details worth spelling out:
@@ -374,10 +376,16 @@ Two details worth spelling out:
 
   | Status       | Meaning                                                      |
   | ------------ | ------------------------------------------------------------ |
-  | `lent`       | a loan is running right now (`startDate <= now <= dueDate`)   |
+  | `lent`       | a loan has started and has not been returned                  |
   | `reserved`   | a loan exists but has not started yet                         |
   | `available`  | no loan holds it                                             |
   | `unavailable`| the owner marked it unavailable                                |
+
+  A loan holds the tool from its start date until it is **returned** — not
+  until its due date. The due date is when the loan *becomes overdue*, not
+  when the tool comes back: a borrower who keeps the tool past the due date
+  still has it, so the tool must not become `available` and be booked by
+  somebody else.
 
   A running loan takes precedence over a future booking, so a tool that is
   lent now and reserved for later is `lent`. `unavailable` is the only status
@@ -387,6 +395,15 @@ Two details worth spelling out:
   Deriving it means there is no transition to schedule: a booking that
   starts tomorrow becomes `lent` on the day without anything having to run,
   and a tool becomes `available` the moment its last loan is closed.
+
+  **The time comes from the client**, not from `Date.now()` on the server. A
+  Convex query is a subscription: it re-runs when the data it reads changes,
+  but *not* when the wall clock moves — the Convex documentation is explicit
+  that "the query is not re-run when `Date.now()` changes". A server-side
+  clock would therefore leave an open subscription showing `reserved` after
+  the loan had started. The client passes the time in as an argument
+  (`convex/lib/clock.ts`), rounded down to the minute so the query cache
+  stays warm; when the argument changes, the subscription re-runs.
 
   A user can only mark a tool `available` or `unavailable`, and only when no
   loan holds or has booked it.
@@ -408,6 +425,13 @@ not overlap.
 So a tool can be lent this weekend and booked for a week in June, and both
 requests can be pending at the same time. Two requests for the *same* weekend
 cannot.
+
+The request form is therefore **not** disabled just because the tool is
+currently lent or reserved: the dates decide, not the current status. The
+only thing that blocks a request is the owner marking the tool
+`unavailable` — and that is checked in Convex, not only in the UI. A
+disabled button is a hint, not a boundary: the mutation has to refuse it
+too.
 
 > **The overlap check is a real conjunction.** Convex filter expressions are
 > plain objects, so `q.lte(...) && q.gte(...)` evaluates to the *second*
@@ -432,7 +456,7 @@ public self-promotion path; an existing admin promotes other users through
 ### 1. Request notifications — `n8n/workflows/request-notifications.json`
 
 Triggered by a Convex → n8n webhook whenever a request is created, approved,
-declined or cancelled.
+declined, cancelled or returned.
 
 1. Convex builds a minimal event and signs it with **HMAC-SHA256**.
 2. n8n recomputes the digest over the request and compares it in constant
@@ -444,6 +468,16 @@ declined or cancelled.
 
 A failed delivery is recorded in Convex as
 `<type>.delivery_failed` so it is visible in the dashboard.
+
+The events and their recipients:
+
+| Event                | Recipient | Why                                        |
+| -------------------- | --------- | ------------------------------------------ |
+| `request.created`    | the lender| somebody wants to borrow the tool          |
+| `request.approved`   | the borrower| the request was granted                   |
+| `request.declined`   | the borrower| the request was refused                   |
+| `request.cancelled`  | the lender| the borrower withdrew                     |
+| `request.returned`   | the other party| the tool is back with its owner        |
 
 ### 2. Overdue reminders — `n8n/workflows/overdue-reminders.json`
 
@@ -753,6 +787,8 @@ npm run lint
 | `tests/reservations.test.ts`       | Overlapping bookings, non-overlapping bookings, the derived tool status, the `lent`/`reserved` precedence. |
 | `tests/filterExpressions.test.ts`  | A Convex filter expression is not a boolean: `a && b` is `b`, so the conditions must be combined with `q.and(...)`. |
 | `tests/sweeperScheduling.test.ts`  | The cron does not start a chain, the self-scheduled run does, at most one chain exists, and an expired lease is found behind a batch of live ones. |
+| `tests/toolHoldings.test.ts`       | A loan holds the tool until it is returned; an unavailable tool refuses requests in Convex; returning a loan emits an event. |
+| `tests/queryClock.test.ts`         | The query time is an argument, rounded to the minute, so a date boundary wakes the subscription. |
 | `tests/operationResults.test.ts`   | The effect and its result are written together; a repeat replays the result; the retention window outlives the signature window. |
 | `tests/operationResults.test.ts`   | The effect and its result are written together; a repeat replays the result. |
 
@@ -819,6 +855,10 @@ delivering what it finds, and the sweeper chain being self-sustaining.
 | A lost response is recoverable                             | Repeat the request ⇒ the stored result comes back.             |
 | A loan due today is not overdue                            | The reminder workflow does not pick it up until tomorrow.        |
 | Two overdue loans get two reminders                        | Run the workflow with two loans ⇒ two notifications, two activity rows, each with its own loan id. |
+| A returned loan notifies the other party                   | Mark a loan returned ⇒ a `request.returned` event is delivered. |
+| An overdue loan still holds the tool                      | Let a loan pass its due date ⇒ the tool is still `lent`, not `available`. |
+| An unavailable tool refuses requests                       | Mark a tool unavailable ⇒ `createRequest` refuses it. |
+| A lent tool can still be requested for other dates        | Open a lent tool ⇒ the request button is enabled. |
 | A failed delivery is retried                               | Point the webhook at a dead port ⇒ the lease is released and a later attempt is accepted. |
 | An orphaned delivery is recovered                          | Release a lease without scheduling a retry ⇒ the sweeper finds it and delivers it. |
 | An event that gave up is not retried                      | Exhaust the attempts ⇒ the claim is terminal and the sweeper ignores it. |
@@ -1030,6 +1070,7 @@ convex/
     dates.ts             timezone-aware calendar days
     timezone.ts          the configured loan timezone
     toolStatus.ts        the availability derived from a tool's loans
+    clock.ts             the current time a query reasons about
     signing.ts           canonical JSON and HMAC
     signedRequest.ts     the shared request-signing scheme
     events.ts            event construction and delivery

@@ -9,6 +9,7 @@ import {
   assertRule,
 } from "./lib/rules";
 import { activeLoansForTool, deriveToolStatus } from "./lib/toolStatus";
+import { queryNow } from "./lib/clock";
 
 const TOOL_NAME_MAX = 80;
 const TOOL_DESCRIPTION_MAX = 500;
@@ -24,6 +25,15 @@ const TOOL_DESCRIPTION_MAX = 500;
 export const listPublicTools = query({
   args: {
     category: v.optional(v.string()),
+    /**
+     * The current time, supplied by the client.
+     *
+     * The status is derived from the loans, and a loan boundary is a date.
+     * A subscription does not re-run when the clock moves, so the time has
+     * to come in as an argument for the client to be woken up. See
+     * `lib/clock.ts`.
+     */
+    now: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
     let tools;
@@ -45,7 +55,7 @@ export const listPublicTools = query({
     // field. A tool can be lent now and reserved for later at the same
     // time, so one field cannot describe it — and a stored field goes stale
     // the moment a loan starts or ends.
-    const now = Date.now();
+    const now = queryNow(args.now);
     const available: Array<{ id: string; name: string; category: string }> =
       [];
 
@@ -73,6 +83,8 @@ export const listTools = query({
   args: {
     category: v.optional(v.string()),
     onlyAvailable: v.optional(v.boolean()),
+    /** The current time, supplied by the client. See `lib/clock.ts`. */
+    now: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
     const user = await requireUserForList(ctx);
@@ -98,7 +110,7 @@ export const listTools = query({
     // field. A tool can be lent now and reserved for later at the same
     // time, so one field cannot describe it — and a stored field goes stale
     // the moment a loan starts or ends.
-    const now = Date.now();
+    const now = queryNow(args.now);
     const listed: Array<{
       id: string;
       ownerId: string;
@@ -151,7 +163,11 @@ export const listTools = query({
  * and admins see the owner id.
  */
 export const getTool = query({
-  args: { toolId: v.id("tools") },
+  args: {
+    toolId: v.id("tools"),
+    /** The current time, supplied by the client. See `lib/clock.ts`. */
+    now: v.optional(v.number()),
+  },
   handler: async (ctx, args) => {
     const user = await requireUserForRead(ctx);
     if (user === null) {
@@ -167,7 +183,7 @@ export const getTool = query({
     // Derived from the loans, so it cannot go stale.
     const status = deriveToolStatus(
       await activeLoansForTool(ctx, tool._id),
-      Date.now(),
+      queryNow(args.now),
       tool.status,
     );
 
@@ -191,8 +207,11 @@ export const getTool = query({
 
 /** The signed-in user's own listings. */
 export const listMyTools = query({
-  args: {},
-  handler: async (ctx) => {
+  args: {
+    /** The current time, supplied by the client. See `lib/clock.ts`. */
+    now: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
     const user = await requireUserForList(ctx);
     if (user === null) {
       return [];
@@ -202,7 +221,7 @@ export const listMyTools = query({
       .withIndex("by_owner", (q) => q.eq("ownerId", user._id))
       .collect();
 
-    const now = Date.now();
+    const now = queryNow(args.now);
     const mine: Array<{
       id: string;
       name: string;
@@ -262,6 +281,8 @@ export const createTool = mutation({
       ? normalizeText(args.description, TOOL_DESCRIPTION_MAX)
       : undefined;
 
+    // `createTool` is a mutation, not a subscription, so the server clock
+    // is the right source here.
     const now = Date.now();
     const toolId = await ctx.db.insert("tools", {
       ownerId: user._id,
@@ -433,8 +454,11 @@ export const deleteTool = mutation({
  * Admin-only: every listing in the system, for moderation.
  */
 export const listAllTools = query({
-  args: {},
-  handler: async (ctx) => {
+  args: {
+    /** The current time, supplied by the client. See `lib/clock.ts`. */
+    now: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
     await requireAdminForRead(ctx);
     const tools = await ctx.db.query("tools").collect();
     const owners = new Map<string, string>();
@@ -444,7 +468,7 @@ export const listAllTools = query({
         owners.set(tool.ownerId, owner?.name ?? "Unknown");
       }
     }
-    const now = Date.now();
+    const now = queryNow(args.now);
     const all: Array<{
       id: string;
       ownerId: string;

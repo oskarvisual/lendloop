@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { useMutation } from "convex/react";
 import { useAuthedQuery } from "@/hooks/useAuthedQuery";
+import { useRoundedMinute } from "@/hooks/useRoundedMinute";
 import { api } from "@convex/_generated/api";
 import { Badge, Button, Card, EmptyState, PageHeading, Skeleton } from "@/components/ui";
 import { ConfirmDialog, StatusMessage } from "@/components/ConfirmDialog";
@@ -77,9 +78,12 @@ function categoryLabel(category: string): string {
 
 function CatalogView() {
   const [category, setCategory] = useState<string | undefined>(undefined);
+  // The time is supplied by the client so the subscription re-runs when a
+  // loan boundary is crossed. See `useRoundedMinute`.
+  const now = useRoundedMinute();
   const tools = useAuthedQuery(
     api.tools.listTools,
-    category === undefined ? {} : { category },
+    category === undefined ? { now } : { category, now },
   );
 
   return (
@@ -166,7 +170,8 @@ function CatalogView() {
 /* -------------------------------------------------------------------------- */
 
 function MyListingsView() {
-  const tools = useAuthedQuery(api.tools.listMyTools, {});
+  const now = useRoundedMinute();
+  const tools = useAuthedQuery(api.tools.listMyTools, { now });
   const deleteTool = useMutation(api.tools.deleteTool);
   const [pendingDelete, setPendingDelete] = useState<{
     id: string;

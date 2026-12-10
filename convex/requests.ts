@@ -141,6 +141,15 @@ export const createRequest = mutation({
       "You cannot borrow your own tool.",
     );
 
+    // The owner may mark a tool unavailable — for example while it is being
+    // repaired. The UI disables the request button in that case, but the
+    // button is not a security boundary: the mutation has to check it too.
+    assertRule(
+      tool.status !== "unavailable",
+      "tool_unavailable",
+      "This tool is not available for borrowing.",
+    );
+
     const range = validateDateRange(args.startDate, args.endDate, {
       timeZone: loanTimezone(),
     });

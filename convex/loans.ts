@@ -3,6 +3,7 @@ import { mutation, query } from "./_generated/server";
 import { requireUser, requireUserForRead, requireUserForList, requireAdminForRead, isAdmin } from "./lib/auth";
 import { RuleError, assertRule } from "./lib/rules";
 import { toolNameMap } from "./lib/toolNames";
+import { emitEvent } from "./lib/events";
 
 /** Loans where the signed-in user is the borrower. */
 export const listMyLoans = query({
@@ -140,6 +141,25 @@ export const markReturned = mutation({
     await ctx.db.patch(loan.requestId, {
       status: "returned",
       updatedAt: now,
+    });
+
+    // The request changed state, so it is notified like every other
+    // transition. The recipient is the **lender**: the tool is coming back
+    // to them. When either party closes the loan, the other one is told.
+    const tool = await ctx.db.get(loan.toolId);
+    const closedByBorrower = user._id === loan.borrowerId;
+
+    await emitEvent(ctx, {
+      type: "request.returned",
+      requestId: loan.requestId,
+      loanId: args.loanId,
+      // The lender is told when the borrower hands the tool back; the
+      // borrower is told when the lender closes the loan on their behalf.
+      recipientId: closedByBorrower ? loan.lenderId : loan.borrowerId,
+      actorId: user._id,
+      toolName: tool?.name,
+      startDate: loan.startDate,
+      dueDate: loan.dueDate,
     });
 
     // The tool's status is **derived** from its loans at read time, so
