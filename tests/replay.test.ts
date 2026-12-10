@@ -210,8 +210,9 @@ describe("delivery claims", () => {
 
   /**
    * The last attempt of a delivery fails. The event must not be marked
-   * delivered, the lease must stay free so a later attempt can recover it,
-   * and the failure must be recorded so it is visible.
+   * delivered, the claim must reach the terminal `failed` state so the
+   * sweeper stops re-driving it, and the failure must be recorded so it is
+   * visible.
    */
   it("leaves an exhausted delivery recoverable and records the failure", async () => {
     const t = convexTest(schema, modules);
@@ -244,24 +245,33 @@ describe("delivery claims", () => {
           eventId: EVENT,
           detail: `Webhook delivery failed after ${attempt} attempt(s)`,
         });
+        await t.mutation(internal.deliveryClaims.completeDelivery, {
+          eventId: EVENT,
+          leaseToken: `token-${attempt}`,
+          state: "failed",
+          now: now + attempt * 1_000,
+        });
       }
     }
 
-    // The event was never delivered.
+    // The event was never delivered, and the claim is terminal.
     const state = await t.mutation(internal.deliveryClaims.getDeliveryState, {
       eventId: EVENT,
     });
-    expect(state?.state).toBe("released");
+    expect(state?.state).toBe("failed");
     expect(state?.state).not.toBe("delivered");
 
-    // The lease is free, so a later attempt can still deliver it.
-    const recovery = await t.mutation(internal.deliveryClaims.claimDelivery, {
-      eventId: EVENT,
-      attempt: MAX_ATTEMPTS + 1,
-      leaseToken: "token-recovery",
-      now: now + 10_000,
-    });
-    expect(recovery.claimed).toBe(true);
+    // A terminal claim is never re-claimed, however many attempts follow.
+    for (const attempt of [4, 5, 10]) {
+      const retry = await t.mutation(internal.deliveryClaims.claimDelivery, {
+        eventId: EVENT,
+        attempt,
+        leaseToken: `token-retry-${attempt}`,
+        now: now + 10_000,
+      });
+      expect(retry.claimed).toBe(false);
+      expect(retry.state).toBe("failed");
+    }
 
     // The failure is visible, and says how many attempts were made.
     const activities = await t.run(async (ctx) => {
@@ -271,5 +281,237 @@ describe("delivery claims", () => {
     expect(activities[0].type).toBe("request.created.delivery_failed");
     expect(activities[0].status).toBe("failed");
     expect(activities[0].detail).toContain("3 attempt");
+  });
+});
+
+/**
+ * The sweeper is what makes an orphaned lease recoverable in practice.
+ *
+ * Without it, a lease that is free or expired is only *claimable* — nothing
+ * is guaranteed to claim it. The sweeper finds those claims and drives them
+ * again.
+ */
+describe("delivery sweeper", () => {
+  const EVENT = "request.created:event:sweep";
+  const PAYLOAD = {
+    eventId: EVENT,
+    type: "request.created",
+    occurredAt: 1_000_000,
+    recipientId: "users|1",
+  };
+  const now = 1_000_000;
+
+  it("finds a released claim and schedules a fresh attempt", async () => {
+    const t = convexTest(schema, modules);
+
+    await t.mutation(internal.deliveryClaims.claimDelivery, {
+      eventId: EVENT,
+      attempt: 1,
+      leaseToken: "token-1",
+      event: PAYLOAD,
+      now,
+    });
+    await t.mutation(internal.deliveryClaims.completeDelivery, {
+      eventId: EVENT,
+      leaseToken: "token-1",
+      state: "released",
+      now,
+    });
+
+    const recoverable = await t.query(
+      internal.deliveryClaims.findRecoverableDeliveries,
+      { now: now + 1_000 },
+    );
+
+    expect(recoverable).toHaveLength(1);
+    expect(recoverable[0].eventId).toBe(EVENT);
+    // The attempt number advances, so the backoff keeps growing.
+    expect(recoverable[0].attempt).toBe(2);
+    // The payload travels with the claim, so the sweeper knows what to send.
+    expect(recoverable[0].event).toEqual(PAYLOAD);
+  });
+
+  it("finds a claim whose lease expired while its owner was running", async () => {
+    const t = convexTest(schema, modules);
+
+    await t.mutation(internal.deliveryClaims.claimDelivery, {
+      eventId: EVENT,
+      attempt: 1,
+      leaseToken: "token-1",
+      event: PAYLOAD,
+      now,
+    });
+
+    // While the lease is live, the sweeper leaves it alone: its owner may
+    // well be running.
+    const live = await t.query(
+      internal.deliveryClaims.findRecoverableDeliveries,
+      { now: now + 1_000 },
+    );
+    expect(live).toHaveLength(0);
+
+    // Once the lease expires, the sweeper picks it up.
+    const stale = await t.query(
+      internal.deliveryClaims.findRecoverableDeliveries,
+      { now: now + 61_000 },
+    );
+    expect(stale).toHaveLength(1);
+    expect(stale[0].state).toBe("pending");
+    expect(stale[0].attempt).toBe(2);
+    expect(stale[0].event).toEqual(PAYLOAD);
+  });
+
+  it("never picks up a delivered or a failed claim", async () => {
+    const t = convexTest(schema, modules);
+
+    for (const [eventId, state] of [
+      ["event:delivered", "delivered"],
+      ["event:failed", "failed"],
+    ] as const) {
+      await t.mutation(internal.deliveryClaims.claimDelivery, {
+        eventId,
+        attempt: 1,
+        leaseToken: `token-${eventId}`,
+        event: { ...PAYLOAD, eventId },
+        now,
+      });
+      await t.mutation(internal.deliveryClaims.completeDelivery, {
+        eventId,
+        leaseToken: `token-${eventId}`,
+        state,
+        now,
+      });
+    }
+
+    const recoverable = await t.query(
+      internal.deliveryClaims.findRecoverableDeliveries,
+      { now: now + 10 * 60_000 },
+    );
+    expect(recoverable).toHaveLength(0);
+  });
+});
+
+/**
+ * Releasing the lease and scheduling the retry happen in **one** mutation.
+ *
+ * That is the fix for the gap where the lease was released in one call and
+ * the retry scheduled in another: a process that died between the two left
+ * the event free with nothing scheduled to pick it up.
+ *
+ * Convex guarantees that scheduling from a mutation is atomic with the
+ * mutation, so the two cannot come apart.
+ */
+describe("releasing a lease and scheduling the retry", () => {
+  const EVENT = "request.created:event:atomic";
+  const PAYLOAD = {
+    eventId: EVENT,
+    type: "request.created",
+    occurredAt: 1_000_000,
+    recipientId: "users|1",
+  };
+
+  it("releases the lease and schedules the next attempt together", async () => {
+    const t = convexTest(schema, modules);
+
+    await t.mutation(internal.deliveryClaims.claimDelivery, {
+      eventId: EVENT,
+      attempt: 1,
+      leaseToken: "token-1",
+      event: PAYLOAD,
+    });
+
+    const result = await t.mutation(
+      internal.deliverySchedule.releaseAndScheduleRetry,
+      {
+        eventId: EVENT,
+        leaseToken: "token-1",
+        attempt: 2,
+        delayMs: 5_000,
+        event: PAYLOAD,
+      },
+    );
+
+    expect(result.updated).toBe(true);
+    expect(result.scheduled).toBe(true);
+
+    // The lease is free, and the payload is still on the claim so the
+    // scheduled attempt — or the sweeper — can send it.
+    const state = await t.mutation(internal.deliveryClaims.getDeliveryState, {
+      eventId: EVENT,
+    });
+    expect(state?.state).toBe("released");
+  });
+
+  it("refuses to release a lease a newer attempt owns", async () => {
+    const t = convexTest(schema, modules);
+
+    await t.mutation(internal.deliveryClaims.claimDelivery, {
+      eventId: EVENT,
+      attempt: 1,
+      leaseToken: "token-1",
+      event: PAYLOAD,
+    });
+
+    // A stale attempt tries to release the lease.
+    const stale = await t.mutation(
+      internal.deliverySchedule.releaseAndScheduleRetry,
+      {
+        eventId: EVENT,
+        leaseToken: "token-stale",
+        attempt: 2,
+        delayMs: 5_000,
+        event: PAYLOAD,
+      },
+    );
+    expect(stale.updated).toBe(false);
+    expect(stale.reason).toBe("lease_not_owned");
+
+    // The lease is untouched: the owner can still release it.
+    const owner = await t.mutation(
+      internal.deliverySchedule.releaseAndScheduleRetry,
+      {
+        eventId: EVENT,
+        leaseToken: "token-1",
+        attempt: 2,
+        delayMs: 5_000,
+        event: PAYLOAD,
+      },
+    );
+    expect(owner.updated).toBe(true);
+  });
+
+  it("never releases a lease that is already delivered", async () => {
+    const t = convexTest(schema, modules);
+
+    await t.mutation(internal.deliveryClaims.claimDelivery, {
+      eventId: EVENT,
+      attempt: 1,
+      leaseToken: "token-1",
+      event: PAYLOAD,
+    });
+    await t.mutation(internal.deliveryClaims.completeDelivery, {
+      eventId: EVENT,
+      leaseToken: "token-1",
+      state: "delivered",
+    });
+
+    const result = await t.mutation(
+      internal.deliverySchedule.releaseAndScheduleRetry,
+      {
+        eventId: EVENT,
+        leaseToken: "token-1",
+        attempt: 2,
+        delayMs: 5_000,
+        event: PAYLOAD,
+      },
+    );
+    expect(result.updated).toBe(false);
+    expect(result.reason).toBe("already_delivered");
+
+    // The event stays delivered.
+    const state = await t.mutation(internal.deliveryClaims.getDeliveryState, {
+      eventId: EVENT,
+    });
+    expect(state?.state).toBe("delivered");
   });
 });

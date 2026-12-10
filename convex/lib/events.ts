@@ -69,6 +69,13 @@ export async function emitEvent(
   if (input.dueDate !== undefined) event.dueDate = input.dueDate;
 
   await ctx.scheduler.runAfter(0, internal.delivery.deliverEvent, { event });
+
+  // Make sure the delivery sweeper is running. It schedules its own next
+  // run, so the chain has to be started once — but it is started from every
+  // event emission so that it comes back up after a deployment restart.
+  //
+  // The check inside the mutation keeps this from starting a second chain.
+  await ctx.runMutation(internal.deliverySweeper.ensureSweeperRunning, {});
 }
 
 /**

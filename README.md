@@ -442,11 +442,83 @@ A daily cron (09:00 server time) starts the run.
 
 | Property              | Guarantee                                                                 | Notes                                                              |
 | --------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| **At least once**      | A failed delivery is retried with exponential backoff (3 attempts).          | The lease is released *before* the retry is scheduled.              |
+| **At least once**      | A failed delivery is retried with exponential backoff (3 attempts).          | The lease is released **and** the retry is scheduled in one mutation. |
+| **Not stranded**       | An event that is not being driven is found by the sweeper.                  | Runs every minute; it drives orphaned and expired leases.           |
 | **Not lost**           | A delivery that exhausts its attempts is recorded as a failed activity.     | It is visible in the dashboard and can be re-delivered.             |
-| **Not double-delivered by Convex** | A lease stops two Convex attempts from delivering at once.     | `delivered` is terminal; a lease that expires is recoverable.       |
+| **Not double-delivered by Convex** | A lease stops two Convex attempts from delivering at once.     | `delivered` and `failed` are terminal.                              |
 | **Not double-recorded** | The effect and its result are written in one transaction.               | A repeat returns the stored result.                                |
+| **Not re-notified**    | An operation's result is kept for 24 hours.                               | Longer than the signature window — see below.                      |
 | **Replay-resistant**  | The signature covers method, path, timestamp, event id and body.          | A captured request cannot be moved or refreshed.                    |
+
+### Delivery recovery
+
+Two things had to be true for a failed delivery to be recoverable, and both
+are easy to get subtly wrong.
+
+**1. The release and the retry schedule must not come apart.** Releasing the
+lease and scheduling the retry in two separate calls leaves a gap: a process
+that dies between them leaves the event free with nothing scheduled to pick
+it up. The lease is *recoverable*, but nothing is going to *recover* it.
+
+Both now happen in a single mutation (`deliverySchedule.releaseAndScheduleRetry`).
+Convex guarantees that scheduling from a mutation is atomic with the
+mutation, so the event can never be stranded in between.
+
+**2. Something has to go looking for the event.** A lease that is free, or
+one whose owner died while holding it, is *claimable* — but claimable is not
+the same as claimed. The **sweeper** (`deliverySweeper.sweepDeliveries`) runs
+every minute and re-drives anything that is not `delivered` and not `failed`:
+
+- a `released` claim — the attempt failed and the retry was lost;
+- a `pending` claim whose lease expired — the attempt died holding it.
+
+For the sweeper to re-drive an event it needs the **event payload**, so the
+payload is stored on the claim row itself. Without it, the sweeper would know
+the event id but not what to send.
+
+The sweeper is driven two ways, because neither is reliable alone:
+
+- a **cron job** (`convex/crons.ts`), the normal way to run a periodic job
+  on Convex Cloud;
+- **self-scheduling** — the sweeper schedules its own next run at the end of
+  every run.
+
+The self-scheduling half is not belt-and-braces: the **self-hosted Convex
+backend stores cron definitions but does not run them** (the cron runner is
+part of the hosted deployment's infrastructure). On a self-hosted deployment
+the cron never fires, so without the self-scheduling fallback an orphaned
+event would sit there forever. The chain is (re)started from every event
+emission, so it comes back up after a deployment restart.
+
+Both drivers only ever *schedule* an attempt. The attempt takes the lease, and
+the lease token guards the completion, so two runs cannot both deliver the
+same event: the second finds the lease held and stops.
+
+**When an event gives up**, it moves to the terminal `failed` state. That is
+what stops the sweeper from re-driving an event forever. The payload stays on
+the claim, so the event is still recoverable by hand.
+
+### The two windows: signature freshness vs. operation idempotency
+
+These answer different questions and have to be different lengths.
+
+| Window                | Question it answers                                     | Length | Where |
+| --------------------- | -------------------------------------------------------- | ------ | ----- |
+| **Signature freshness** | "Is this request fresh?"                                  | 5 min  | `MAX_SIGNATURE_AGE_MS` |
+| **Operation idempotency** | "Has this operation already run?"                        | 24 h   | `OPERATION_IDEMPOTENCY_TTL_MS` |
+
+The signature window bounds how long a captured request can be replayed, so
+five minutes is right for it.
+
+The idempotency window has to cover the whole period in which the operation
+*can repeat*. The daily reminder workflow re-runs once a day and sends the
+same operation key for the same loan and the same calendar day. If the result
+were pruned after the signature window, the next day's run would notify the
+borrower again for a reminder they already received — which is exactly the
+bug that a five-minute idempotency window causes.
+
+So the result is kept for a day, and the operation key (`<loanId>:reminder:
+<YYYY-MM-DD>`) does the rest of the work.
 
 ### What is *not* guaranteed
 
@@ -492,15 +564,16 @@ again. Only the provider's own idempotency closes that gap. So the mock
 channel must not be read as evidence that delivery is exactly-once.
 
 **Recovering a failed delivery:** the failure is recorded as
-`<type>.delivery_failed`, with the attempt count in the detail. The lease is
-left `released`, so the event is still recoverable — re-running
+`<type>.delivery_failed`, with the attempt count in the detail. The claim is
+`released`, so the event is still recoverable — re-running
 `delivery:deliverEvent` with the same event payload claims it and delivers.
 The event id is unchanged, so the operation stays deduplicated.
 
 In practice the recovery does not need a manual step: the last attempt
 schedules a backoff retry before it gives up, and that retry delivers once
-the webhook is reachable again. The manual path exists for the case where
-the backoff window has already passed.
+the webhook is reachable again. The sweeper is the backstop for the case
+where even that retry was lost. The manual path exists for the case where
+the attempts were exhausted and the claim went terminal.
 
 ### Replay protection vs. operation idempotency
 
@@ -517,6 +590,7 @@ The consequence:
 | -------------------------------------------------------------- | -------------------------------------------------------------- |
 | The same request is repeated after the operation completed        | The stored result is returned; the effect does not run again.  |
 | The same request is repeated after the operation **failed**       | The operation runs again — the previous attempt never committed. |
+| The same request is repeated a day later (the daily workflow)     | The stored result is returned; no second notification.          |
 | A captured request is replayed with a fresh timestamp           | Rejected: the signature covers the timestamp.                   |
 | A captured request is replayed verbatim inside the window      | The operation result short-circuits it; no second effect.      |
 
@@ -613,7 +687,8 @@ npm run lint
 | `tests/signedRequest.test.ts`      | The request-signing scheme: method, path, timestamp and event id are all covered. |
 | `tests/convex.integration.test.ts` | Tool ownership, the request lifecycle, role checks, admin permissions, the public payload shape, overlapping bookings. |
 | `tests/automation.test.ts`         | Activity write-back, idempotent replay, invalid ids, `null` tolerance. |
-| `tests/replay.test.ts`             | The delivery lease: terminal `delivered`, expired leases, lease ownership. |
+| `tests/replay.test.ts`             | The delivery lease: terminal states, expired leases, lease ownership, the atomic release-and-schedule, the sweeper's search. |
+| `tests/operationResults.test.ts`   | The effect and its result are written together; a repeat replays the result; the retention window outlives the signature window. |
 | `tests/operationResults.test.ts`   | The effect and its result are written together; a repeat replays the result. |
 
 The integration tests use [`convex-test`](https://www.npmjs.com/package/convex-test),
@@ -636,6 +711,9 @@ node scripts/validate-integration.mjs
 # The delivery retry path (points the webhook at a dead port itself)
 node scripts/validate-delivery-retry.mjs
 
+# The sweeper: orphaned and expired deliveries are re-driven
+node scripts/validate-sweeper.mjs
+
 # A signed request from a terminal
 node scripts/signed-request.mjs /api/automation/overdue-loans '{}'
 ```
@@ -646,10 +724,15 @@ signature moved to another path, an oversized body, and a repeated request.
 
 `validate-delivery-retry.mjs` covers: a delivery that fails while the webhook
 is down, the lease being released, a later attempt being accepted, the event
-never being marked delivered without a successful send, and the recovery —
-the same event delivering once the webhook is back. The script points the
-webhook at a dead port for the duration and restores it afterwards, so it is
-safe to run against a working stack.
+never being marked delivered without a successful send, the recovery — the
+same event delivering once the webhook is back — and the terminal state of an
+event that exhausts its attempts. The script points the webhook at a dead
+port for the duration and restores it afterwards, so it is safe to run
+against a working stack.
+
+`validate-sweeper.mjs` covers: an orphaned lease being found, an expired
+lease being found, the payload travelling with the claim, the sweeper
+delivering what it finds, and the sweeper chain being self-sustaining.
 
 ### Manual checks
 
@@ -672,6 +755,9 @@ safe to run against a working stack.
 | A loan due today is not overdue                            | The reminder workflow does not pick it up until tomorrow.        |
 | Two overdue loans get two reminders                        | Run the workflow with two loans ⇒ two notifications, two activity rows, each with its own loan id. |
 | A failed delivery is retried                               | Point the webhook at a dead port ⇒ the lease is released and a later attempt is accepted. |
+| An orphaned delivery is recovered                          | Release a lease without scheduling a retry ⇒ the sweeper finds it and delivers it. |
+| An event that gave up is not retried                      | Exhaust the attempts ⇒ the claim is terminal and the sweeper ignores it. |
+| The same loan is not reminded twice in a day              | Run the reminder workflow twice ⇒ one activity row per loan.     |
 
 ### End-to-end check
 
@@ -685,6 +771,7 @@ The workflows are exercised against the real Convex deployment:
 # 2. Check the HTTP endpoints
 node scripts/validate-integration.mjs
 node scripts/validate-delivery-retry.mjs
+node scripts/validate-sweeper.mjs
 
 # 3. Check the outcome
 npx convex run --inline-query \
@@ -778,10 +865,19 @@ deployment. Before going live, address at least the following.
 
 ## Known limitations
 
-- **Delivery retries are in-process.** A failed webhook is retried three times
-  with exponential backoff by the Convex action, but the retries do not
-  survive a Convex restart. A durable queue is still the right answer for
-  production (see above).
+- **Delivery retries are scheduled, not queued.** A failed webhook is retried
+  three times with exponential backoff, and the retry is scheduled by the same
+  mutation that releases the lease, so the two cannot come apart. But the
+  scheduled function is not a durable queue: it is lost if the deployment is
+  torn down before it runs. The sweeper is the backstop, but a durable queue
+  is still the right answer for production (see above).
+- **The self-hosted Convex backend does not run cron jobs.** It stores the
+  cron definitions (`Crons Added: [...]` in the backend log) but the runner is
+  part of the hosted deployment's infrastructure, so the cron never fires
+  locally. That is why the sweeper also schedules its own next run — without
+  that, an orphaned event would sit there forever on a self-hosted
+  deployment. On Convex Cloud both drivers run, and they are safe to run
+  together because the lease serialises the actual delivery.
 - **Delivery is not exactly-once.** The lease stops two Convex attempts from
   delivering at the same time, but it cannot stop n8n from processing a
   webhook whose response Convex never saw. The write-back is safe; the
@@ -801,7 +897,9 @@ deployment. Before going live, address at least the following.
   overall. Add a retention job.
 - **`operationResults`, `seenEventIds` and `deliveryClaims` also grow.**
   `operationResults` and `seenEventIds` are pruned once their window passes;
-  `deliveryClaims` has no pruning yet.
+  `deliveryClaims` has no pruning yet. It should be pruned once a claim is
+  terminal and older than the idempotency window — but note that the sweeper
+  reads it every minute, so pruning has to keep the recent rows.
 - **The category filter on the landing page runs client-side** over the
   already-fetched public list. That is deliberate: it keeps the request count
   low and guarantees the filter cannot leak fields the public query does not
@@ -838,9 +936,12 @@ convex/
   requests.ts            the request state machine
   loans.ts               loans, returns, activity trail
   automation.ts          activity write-back and the overdue query
-  delivery.ts            the delivery action: lease, sign, send, retry
-  deliveryRetry.ts       schedules the next attempt (breaks the type cycle)
-  deliveryClaims.ts      the delivery lease: claim, complete, state
+  delivery.ts            the delivery entry point
+  deliveryAttempt.ts     one delivery attempt: lease, sign, send, complete
+  deliverySchedule.ts    the atomic release-and-schedule mutation
+  deliveryClaims.ts      the delivery lease: claim, complete, state, recover
+  deliverySweeper.ts     re-drives orphaned deliveries (cron + self-scheduled)
+  crons.ts               the periodic sweep
   operationResults.ts    the effect and its result, written together
   seenEventIds.ts        replay protection for inbound requests
   devSeed.ts             local-only seeding helpers (guarded)
@@ -869,7 +970,8 @@ scripts/
   fix-n8n-reminder-key.mjs    use Convex's idempotency key
   n8n-dev-api-key.mjs         create a local n8n API key
   validate-integration.mjs    the HTTP endpoints: security and idempotency
-  validate-delivery-retry.mjs the delivery retry path
+  validate-delivery-retry.mjs the delivery retry and recovery path
+  validate-sweeper.mjs        the sweeper: orphaned deliveries are re-driven
   signed-request.mjs          send a signed request from a terminal
   seed-local-data.mjs         sample data for local development
 docker-compose.yml      n8n

@@ -3,7 +3,10 @@ import { httpAction } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { env } from "./_generated/server";
 import { authenticateN8n, exceedsMaxBody } from "./http/auth";
-import { MAX_SIGNATURE_AGE_MS } from "./lib/signing";
+import {
+  MAX_SIGNATURE_AGE_MS,
+  OPERATION_IDEMPOTENCY_TTL_MS,
+} from "./lib/signing";
 
 /**
  * HTTP endpoints consumed by the n8n workflows.
@@ -117,7 +120,10 @@ http.route({
         requestId: parsed.requestId ?? undefined,
         eventId: parsed.eventId ?? undefined,
         detail: parsed.detail ?? undefined,
-        expiresAt: Date.now() + MAX_SIGNATURE_AGE_MS,
+        // The result is kept for the whole period in which this operation
+        // can repeat, which is longer than the signature window: the daily
+        // reminder workflow re-sends the same operation key once a day.
+        expiresAt: Date.now() + OPERATION_IDEMPOTENCY_TTL_MS,
       },
     )) as { replayed: boolean; status: number; response: string | null };
 
@@ -184,7 +190,10 @@ http.route({
         eventId: parsed.eventId,
         message: parsed.message ?? undefined,
         idempotencyKey: `notify:${parsed.eventId}`,
-        expiresAt: Date.now() + MAX_SIGNATURE_AGE_MS,
+        // Kept for the whole period in which the notification can repeat.
+        // The signature window is shorter and would let the same event
+        // notify the borrower a second time.
+        expiresAt: Date.now() + OPERATION_IDEMPOTENCY_TTL_MS,
       },
     )) as { replayed: boolean; status: number; response: string | null };
 

@@ -9,9 +9,12 @@
  */
 
 import type * as automation from "../automation.js";
+import type * as crons from "../crons.js";
 import type * as delivery from "../delivery.js";
+import type * as deliveryAttempt from "../deliveryAttempt.js";
 import type * as deliveryClaims from "../deliveryClaims.js";
-import type * as deliveryRetry from "../deliveryRetry.js";
+import type * as deliverySchedule from "../deliverySchedule.js";
+import type * as deliverySweeper from "../deliverySweeper.js";
 import type * as devSeed from "../devSeed.js";
 import type * as http from "../http.js";
 import type * as http_auth from "../http/auth.js";
@@ -38,9 +41,12 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   automation: typeof automation;
+  crons: typeof crons;
   delivery: typeof delivery;
+  deliveryAttempt: typeof deliveryAttempt;
   deliveryClaims: typeof deliveryClaims;
-  deliveryRetry: typeof deliveryRetry;
+  deliverySchedule: typeof deliverySchedule;
+  deliverySweeper: typeof deliverySweeper;
   devSeed: typeof devSeed;
   http: typeof http;
   "http/auth": typeof http_auth;

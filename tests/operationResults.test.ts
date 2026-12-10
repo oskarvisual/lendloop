@@ -2,6 +2,10 @@ import { describe, expect, it } from "vitest";
 import { convexTest } from "convex-test";
 import { internal } from "../convex/_generated/api";
 import schema from "../convex/schema";
+import {
+  MAX_SIGNATURE_AGE_MS,
+  OPERATION_IDEMPOTENCY_TTL_MS,
+} from "../convex/lib/signing";
 
 const modules = import.meta.glob("../convex/**/*.ts");
 
@@ -148,5 +152,63 @@ describe("operation results", () => {
       },
     );
     expect(stillReplayed.replayed).toBe(true);
+  });
+});
+
+/**
+ * The idempotency window and the signature window answer different
+ * questions, and they have to be different lengths.
+ *
+ * The signature window bounds how long a captured request can be replayed —
+ * five minutes is right for that. The idempotency window has to cover the
+ * whole period in which the operation can *repeat*: the daily reminder
+ * workflow re-runs once a day and sends the same operation key for the same
+ * loan and the same calendar day.
+ *
+ * If the result were pruned after the signature window, the next day's run
+ * would notify the borrower again for a reminder they already received.
+ */
+describe("operation idempotency retention", () => {
+  it("keeps the result for longer than the signature window", () => {
+    expect(OPERATION_IDEMPOTENCY_TTL_MS).toBeGreaterThan(
+      MAX_SIGNATURE_AGE_MS,
+    );
+    // It has to cover a whole day, because the reminder workflow runs daily.
+    expect(OPERATION_IDEMPOTENCY_TTL_MS).toBeGreaterThanOrEqual(
+      24 * 60 * 60 * 1000,
+    );
+  });
+
+  it("does not prune a result while the operation can still repeat", async () => {
+    const t = convexTest(schema, modules);
+    const now = 1_000_000;
+
+    await t.mutation(internal.operationResults.runNotificationOperation, {
+      type: "loan.reminder_sent",
+      recipientId: "users|1",
+      eventId: "event:reminder",
+      idempotencyKey: "notify:event:reminder",
+      expiresAt: now + OPERATION_IDEMPOTENCY_TTL_MS,
+    });
+
+    // A day later the result is still there: the daily workflow re-runs
+    // within this window and must not notify again.
+    const pruned = await t.mutation(
+      internal.operationResults.pruneOperationResults,
+      { now: now + 24 * 60 * 60 * 1000 },
+    );
+    expect(pruned.pruned).toBe(0);
+
+    const repeat = await t.mutation(
+      internal.operationResults.runNotificationOperation,
+      {
+        type: "loan.reminder_sent",
+        recipientId: "users|1",
+        eventId: "event:reminder",
+        idempotencyKey: "notify:event:reminder",
+        expiresAt: now + OPERATION_IDEMPOTENCY_TTL_MS,
+      },
+    );
+    expect(repeat.replayed).toBe(true);
   });
 });

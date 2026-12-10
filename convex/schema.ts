@@ -193,11 +193,23 @@ export default defineSchema({
    * strand the event.
    *
    * `state: "delivered"` is terminal — the event is never sent again.
+   * `state: "failed"` is also terminal: the attempts were exhausted and the
+   * failure was recorded. It exists so the sweeper stops re-driving an event
+   * that has already given up.
+   *
+   * The event payload is stored **on the claim**. Without it, a sweeper that
+   * finds an orphaned lease would know the event id but not what to send, so
+   * the event could never be recovered.
    */
   deliveryClaims: defineTable({
     eventId: v.string(),
     state: v.optional(
-      v.union(v.literal("pending"), v.literal("delivered"), v.literal("released")),
+      v.union(
+        v.literal("pending"),
+        v.literal("delivered"),
+        v.literal("released"),
+        v.literal("failed"),
+      ),
     ),
     attempt: v.optional(v.number()),
     /** Identifies the attempt that owns the lease. */
@@ -206,6 +218,10 @@ export default defineSchema({
     /** When the lease expires and another attempt may take it. */
     expiresAt: v.optional(v.number()),
     completedAt: v.optional(v.number()),
+    /** The event to deliver, so an orphaned lease can be recovered. */
+    event: v.optional(v.any()),
+    /** Set when the attempts were exhausted, so the sweeper stops. */
+    gaveUpAt: v.optional(v.number()),
     createdAt: v.number(),
   })
     .index("by_eventId", ["eventId"])

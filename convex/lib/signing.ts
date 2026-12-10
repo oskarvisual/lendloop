@@ -91,6 +91,29 @@ export function verifySignature(
 export const MAX_SIGNATURE_AGE_MS = 5 * 60 * 1000;
 
 /**
+ * How long a completed operation's result is kept for idempotency.
+ *
+ * This is deliberately **not** the signature window. The two answer different
+ * questions:
+ *
+ *  - the signature window answers "is this request fresh?", and a short
+ *    window is right: it bounds how long a captured request can be replayed.
+ *  - the idempotency window answers "has this operation already run?", and
+ *    it has to cover the whole period in which the operation *can* repeat.
+ *
+ * The daily reminder workflow re-runs once a day and sends the same event id
+ * for the same loan and the same calendar day. If the result were pruned
+ * after the signature window, the next run would notify the borrower again
+ * for a reminder they already received. So the result has to outlive the
+ * window in which the operation repeats.
+ *
+ * A day covers the reminder workflow's repeat. The request-notification
+ * operations are keyed per request and never repeat, but keeping them for the
+ * same period costs nothing and keeps one rule for the whole table.
+ */
+export const OPERATION_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+
+/**
  * Reject requests whose timestamp is missing, malformed, in the future, or
  * older than the allowed window. This limits replay of a captured payload.
  */

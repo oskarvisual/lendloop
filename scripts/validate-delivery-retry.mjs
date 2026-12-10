@@ -1,22 +1,28 @@
 #!/usr/bin/env node
-// Exercises the delivery retry path against the real Convex deployment.
+// Exercises the delivery retry and recovery paths against the real Convex
+// deployment.
 //
-// The webhook URL points at a port with nothing listening, so every attempt
-// fails. The point is to check that:
+// The scenarios:
 //
-//  - the failure is reported and a retry is scheduled;
-//  - the delivery lease is released, so a later attempt can still deliver;
-//  - the event is never marked as delivered without a successful send.
+//  1. A delivery that fails while the webhook is down is reported, and a
+//     retry is scheduled.
+//  2. The lease is released, so a later attempt can take it.
+//  3. The event is never marked delivered without a successful send.
+//  4. The same event delivers once the webhook comes back — the scheduled
+//     retry picks it up.
+//  5. An event that exhausts its attempts ends in the terminal `failed`
+//     state, is recorded, and is not re-driven by the sweeper.
 //
-// Internal functions are invoked through the Convex CLI, which authenticates
-// with the deployment's admin key.
+// The webhook is pointed at a dead port for the parts that need it, and
+// restored afterwards.
 //
-// Usage: node scripts/validate-delivery-retry.mjs
+// Usage:
+//   CONVEX_SELF_HOSTED_URL=... CONVEX_SELF_HOSTED_ADMIN_KEY=... \
+//     node scripts/validate-delivery-retry.mjs
 import { execFileSync } from "node:child_process";
 
 const CONVEX_URL = process.env.CONVEX_SELF_HOSTED_URL ?? "http://127.0.0.1:3210";
-const CONVEX_ADMIN_KEY =
-  process.env.CONVEX_SELF_HOSTED_ADMIN_KEY ?? "";
+const CONVEX_ADMIN_KEY = process.env.CONVEX_SELF_HOSTED_ADMIN_KEY ?? "";
 
 // The port n8n listens on, so the webhook can be restored afterwards.
 const LIVE_WEBHOOK = "http://host.docker.internal:5678/webhook/lendloop-events";
@@ -78,10 +84,37 @@ function convexCall(functionName, args) {
   }
 }
 
+/** Run an inline Convex query. */
+function convexQuery(js) {
+  const output = execFileSync(
+    "npx",
+    [
+      "convex",
+      "run",
+      "--inline-query",
+      js,
+      "--url",
+      CONVEX_URL,
+      "--admin-key",
+      CONVEX_ADMIN_KEY,
+    ],
+    { encoding: "utf8" },
+  );
+  try {
+    return JSON.parse(output);
+  } catch {
+    return output;
+  }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const stamp = Date.now();
+
 const EVENT = {
-  eventId: `delivery-retry-probe:${Date.now()}`,
+  eventId: `delivery-retry-probe:${stamp}`,
   type: "request.created",
-  occurredAt: Date.now(),
+  occurredAt: stamp,
   recipientId: "users|probe",
 };
 
@@ -165,44 +198,112 @@ try {
     );
   }
 
-  console.log("\n5. The same event delivers once the webhook is back");
+  console.log("\n5. The event delivers once the webhook is back");
   {
-    // Put the real webhook back and deliver the same event again. This is
-    // the recovery path: the event id is unchanged, so the operation stays
-    // deduplicated.
-    setWebhook(LIVE_WEBHOOK);
-    const result = convexCall("delivery:deliverEvent", {
-      event: EVENT,
-      attempt: 4,
+    // A fresh event, so the scenario above — which drove every attempt with
+    // the webhook down — has not exhausted it.
+    //
+    // This is the realistic recovery: the webhook comes back before the
+    // attempts run out, and the scheduled retry delivers the event.
+    const recovering = {
+      ...EVENT,
+      eventId: `${EVENT.eventId}:recovering`,
+    };
+
+    // One failed attempt, with the webhook still down.
+    convexCall("delivery:deliverEvent", {
+      event: recovering,
+      attempt: 1,
     });
 
-    // The scheduled backoff retry may have won the race and delivered the
-    // event already. Either way the event must end up delivered — the point
-    // is that it is recoverable, not that a particular attempt won.
-    check(
-      "the event is delivered after the webhook comes back",
-      result?.delivered === true || result?.reason === "not_claimed",
-      JSON.stringify(result),
-    );
+    // Put the real webhook back. The retry that was scheduled while the
+    // webhook was down now fires and delivers the event.
+    setWebhook(LIVE_WEBHOOK);
+
+    // Wait for the scheduled retry to run.
+    await sleep(12_000);
 
     const state = convexCall("deliveryClaims:getDeliveryState", {
-      eventId: EVENT.eventId,
+      eventId: recovering.eventId,
     });
     check(
-      "the lease is now delivered",
+      "the event is delivered after the webhook comes back",
       state?.state === "delivered",
       JSON.stringify(state),
     );
 
     // And it stays delivered: a further attempt cannot re-claim it.
     const after = convexCall("delivery:deliverEvent", {
-      event: EVENT,
-      attempt: 5,
+      event: recovering,
+      attempt: 9,
     });
     check(
       "a further attempt cannot re-claim a delivered event",
       after?.reason === "not_claimed" && after?.state === "delivered",
       JSON.stringify(after),
+    );
+  }
+
+  console.log("\n6. An event that exhausts its attempts is terminal, not retried");
+  {
+    // Point the webhook at the dead port again, so the attempts really fail.
+    setWebhook(DEAD_WEBHOOK);
+
+    // A separate event, driven through every attempt with the webhook down.
+    // It must end in the terminal `failed` state, so the sweeper stops
+    // re-driving it.
+    const exhausted = {
+      ...EVENT,
+      eventId: `${EVENT.eventId}:exhausted`,
+    };
+
+    for (const attempt of [1, 2, 3]) {
+      convexCall("delivery:deliverEvent", {
+        event: exhausted,
+        attempt,
+      });
+    }
+
+    const state = convexCall("deliveryClaims:getDeliveryState", {
+      eventId: exhausted.eventId,
+    });
+    check(
+      "the event is not delivered",
+      state?.state !== "delivered",
+      JSON.stringify(state),
+    );
+    check(
+      "the claim is terminal",
+      state?.state === "failed",
+      JSON.stringify(state),
+    );
+
+    // The sweeper must not pick it up.
+    const recoverable = convexCall(
+      "deliveryClaims:findRecoverableDeliveries",
+      {},
+    );
+    const found = Array.isArray(recoverable)
+      ? recoverable.find((r) => r.eventId === exhausted.eventId)
+      : undefined;
+    check("the sweeper ignores it", found === undefined, JSON.stringify(found));
+
+    // The failure is recorded and visible.
+    const activities = convexQuery(
+      `const a = await ctx.db.query("automationActivity").filter(q => q.eq(q.field("eventId"), "${exhausted.eventId}")).collect(); return a.map(x => ({type: x.type, status: x.status, detail: x.detail}));`,
+    );
+    check(
+      "the failure is recorded",
+      Array.isArray(activities) &&
+        activities.length === 1 &&
+        activities[0].type === "request.created.delivery_failed",
+      JSON.stringify(activities),
+    );
+    check(
+      "the failure says how many attempts were made",
+      Array.isArray(activities) &&
+        activities[0].detail?.includes("3 attempt"),
+      JSON.stringify(activities),
     );
   }
 } finally {
